@@ -236,6 +236,8 @@ public class PlayerActivity extends Activity {
     boolean apiAccessPartial;
     String apiTitle;
     List<MediaItem.SubtitleConfiguration> apiSubs = new ArrayList<>();
+    /** HTTP headers the calling app needs on the stream requests (e.g. Referer, User-Agent) */
+    final Map<String, String> apiHeaders = new HashMap<>();
     boolean intentReturnResult;
     boolean playbackFinished;
 
@@ -303,52 +305,7 @@ public class PlayerActivity extends Activity {
             if (SubtitleUtils.isSubtitle(uri, type)) {
                 handleSubtitles(uri);
             } else {
-                Bundle bundle = launchIntent.getExtras();
-                if (bundle != null) {
-                    apiAccess = bundle.containsKey(API_POSITION) || bundle.containsKey(API_RETURN_RESULT)
-                            || bundle.containsKey(API_SUBS) || bundle.containsKey(API_SUBS_ENABLE);
-                    if (apiAccess) {
-                        mPrefs.setPersistent(false);
-                    } else if (bundle.containsKey(API_TITLE)) {
-                        apiAccessPartial = true;
-                    }
-                    apiTitle = bundle.getString(API_TITLE);
-                }
-
-                mPrefs.updateMedia(this, uri, type);
-
-                if (bundle != null) {
-                    Uri defaultSub = null;
-                    Parcelable[] subsEnable = bundle.getParcelableArray(API_SUBS_ENABLE);
-                    if (subsEnable != null && subsEnable.length > 0) {
-                        defaultSub = (Uri) subsEnable[0];
-                    }
-
-                    Parcelable[] subs = bundle.getParcelableArray(API_SUBS);
-                    String[] subsName = bundle.getStringArray(API_SUBS_NAME);
-                    if (subs != null && subs.length > 0) {
-                        for (int i = 0; i < subs.length; i++) {
-                            Uri sub = (Uri) subs[i];
-                            String name = null;
-                            if (subsName != null && subsName.length > i) {
-                                name = subsName[i];
-                            }
-                            apiSubs.add(SubtitleUtils.buildSubtitle(this, sub, name, sub.equals(defaultSub)));
-                        }
-                    }
-                }
-
-                if (apiSubs.isEmpty()) {
-                    searchSubtitles();
-                }
-
-                if (bundle != null) {
-                    intentReturnResult = bundle.getBoolean(API_RETURN_RESULT);
-
-                    if (bundle.containsKey(API_POSITION)) {
-                        mPrefs.updatePosition((long) bundle.getInt(API_POSITION));
-                    }
-                }
+                openVideoIntent(uri, type, launchIntent.getExtras());
             }
             focusPlay = true;
         }
@@ -833,7 +790,14 @@ public class PlayerActivity extends Activity {
         if (intentReturnResult) {
             Intent intent = new Intent("com.mxtech.intent.result.VIEW");
             intent.putExtra(API_END_BY, playbackFinished ? "playback_completion" : "user");
-            if (!playbackFinished) {
+            if (playbackFinished) {
+                // Watched to the end: also send the length, so apps that only read the position
+                // (e.g. Nuvio) mark the episode as watched
+                if (player != null && player.getDuration() != C.TIME_UNSET) {
+                    intent.putExtra(API_DURATION, (int) player.getDuration());
+                    intent.putExtra(API_POSITION, (int) player.getDuration());
+                }
+            } else {
                 if (player != null) {
                     long duration = player.getDuration();
                     if (duration != C.TIME_UNSET) {
@@ -854,6 +818,64 @@ public class PlayerActivity extends Activity {
         super.finish();
     }
 
+    /**
+     * Opens a video sent by another app. Apps that use DV Player as their external player
+     * (Nuvio, Stremio, Kodi...) add the title, subtitles, start position, HTTP headers and ask
+     * for the position back when the player closes (MX Player / Just Player API).
+     */
+    private void openVideoIntent(Uri uri, String type, @Nullable Bundle bundle) {
+        if (bundle != null) {
+            apiAccess = bundle.containsKey(API_POSITION) || bundle.containsKey(API_RETURN_RESULT)
+                    || bundle.containsKey(API_SUBS) || bundle.containsKey(API_SUBS_ENABLE);
+            if (apiAccess) {
+                mPrefs.setPersistent(false);
+            } else if (bundle.containsKey(API_TITLE)) {
+                apiAccessPartial = true;
+            }
+            apiTitle = bundle.getString(API_TITLE);
+            try {
+                apiHeaders.putAll(ExternalApps.parseHeaders(bundle.getStringArray(ExternalApps.EXTRA_HEADERS)));
+            } catch (RuntimeException e) {
+                Log.w("DVPlayer", "Unreadable headers from the calling app", e);
+            }
+        }
+
+        mPrefs.updateMedia(this, uri, type);
+
+        if (bundle != null) {
+            Uri defaultSub = null;
+            Parcelable[] subsEnable = bundle.getParcelableArray(API_SUBS_ENABLE);
+            if (subsEnable != null && subsEnable.length > 0) {
+                defaultSub = (Uri) subsEnable[0];
+            }
+
+            Parcelable[] subs = bundle.getParcelableArray(API_SUBS);
+            String[] subsName = bundle.getStringArray(API_SUBS_NAME);
+            if (subs != null && subs.length > 0) {
+                for (int i = 0; i < subs.length; i++) {
+                    Uri sub = (Uri) subs[i];
+                    String name = null;
+                    if (subsName != null && subsName.length > i) {
+                        name = subsName[i];
+                    }
+                    apiSubs.add(SubtitleUtils.buildSubtitle(this, sub, name, sub.equals(defaultSub)));
+                }
+            }
+        }
+
+        if (apiSubs.isEmpty()) {
+            searchSubtitles();
+        }
+
+        if (bundle != null) {
+            intentReturnResult = bundle.getBoolean(API_RETURN_RESULT);
+
+            if (bundle.containsKey(API_POSITION)) {
+                mPrefs.updatePosition((long) bundle.getInt(API_POSITION));
+            }
+        }
+    }
+
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
@@ -867,8 +889,11 @@ public class PlayerActivity extends Activity {
                 if (SubtitleUtils.isSubtitle(uri, type)) {
                     handleSubtitles(uri);
                 } else {
-                    mPrefs.updateMedia(this, uri, type);
-                    searchSubtitles();
+                    // A new video while the player is still open (e.g. in picture-in-picture):
+                    // drop what the previous app sent and read title, subtitles, position and
+                    // headers of this one
+                    resetApiAccess();
+                    openVideoIntent(uri, type, intent.getExtras());
                 }
                 focusPlay = true;
                 initializePlayer();
@@ -1131,6 +1156,9 @@ public class PlayerActivity extends Activity {
         apiAccessPartial = false;
         apiTitle = null;
         apiSubs.clear();
+        apiHeaders.clear();
+        intentReturnResult = false;
+        playbackFinished = false;
         mPrefs.setPersistent(true);
     }
 
@@ -1322,20 +1350,23 @@ public class PlayerActivity extends Activity {
                 .setTrackSelector(trackSelector);
 
         // HTTP(S): longer timeouts, redirects between http and https followed (e.g. links that
-        // redirect to a download server), user:password@ in the address sent as Basic auth
+        // redirect to a download server), headers sent by the calling app added to the requests,
+        // user:password@ in the address sent as Basic auth
         final DefaultHttpDataSource.Factory httpDataSourceFactory = new DefaultHttpDataSource.Factory()
                 .setConnectTimeoutMs(HTTP_CONNECT_TIMEOUT_MS)
                 .setReadTimeoutMs(HTTP_READ_TIMEOUT_MS)
                 .setAllowCrossProtocolRedirects(true);
+        final HashMap<String, String> headers = new HashMap<>(apiHeaders);
         if (haveMedia && isNetworkUri) {
             if (mPrefs.mediaUri.getScheme().toLowerCase().startsWith("http")) {
-                HashMap<String, String> headers = new HashMap<>();
                 String userInfo = mPrefs.mediaUri.getUserInfo();
                 if (userInfo != null && userInfo.length() > 0 && userInfo.contains(":")) {
                     headers.put("Authorization", "Basic " + Base64.encodeToString(userInfo.getBytes(), Base64.NO_WRAP));
-                    httpDataSourceFactory.setDefaultRequestProperties(headers);
                 }
             }
+        }
+        if (!headers.isEmpty()) {
+            httpDataSourceFactory.setDefaultRequestProperties(headers);
         }
         playerBuilder.setMediaSourceFactory(new DefaultMediaSourceFactory(
                 new DefaultDataSource.Factory(this, httpDataSourceFactory), extractorsFactory));

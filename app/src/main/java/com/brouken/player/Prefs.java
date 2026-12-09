@@ -291,6 +291,8 @@ class Prefs {
                 mediaType = context.getContentResolver().getType(mediaUri);
             }
         }
+        // HLS and DASH links labelled with a type the player does not know would be read as files
+        mediaType = ExternalApps.normalizeMimeType(mediaType);
 
         if (persistentMode) {
             final SharedPreferences.Editor sharedPreferencesEditor = mSharedPreferences.edit();

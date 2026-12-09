@@ -12,8 +12,8 @@ DV Player is an unofficial fork of [Just (Video) Player](https://github.com/mone
 **[🌐 Sito / Website](https://imperatore31.github.io/JustPlayerDV/)** · **[⬇️ Scarica l'ultima versione / Download the latest version](../../releases/latest)** · **[❤️ Sostieni il progetto / Support the project](https://paypal.me/imperatore31)**
 
 > **🆕 Novità / What's new – [ultima versione / latest version](../../releases/latest)**
-> - 🇮🇹 **Audio più affidabile:** se il decoder audio del dispositivo si blocca, il video riparte da solo con quello dell'app. **Corretto:** i film Dolby Vision con la traccia video che ha un nome (frequente nei remux) non partivano. Ora partono. Se un video non si può leggere, adesso compare un messaggio con la causa. Streaming più tollerante con i server lenti. **Audio olografico 7.1 per cuffie.**
-> - 🇬🇧 **More reliable audio:** when the device audio decoder fails, the video restarts by itself with the app's one. **Fixed:** Dolby Vision movies whose video track has a name (common in remuxes) did not start. They do now. When a video can't be read, a message now tells why. More tolerant streaming with slow servers. **7.1 virtual surround for headphones.**
+> - 🇮🇹 **Compatibilità con Nuvio migliorata:** i link HLS/DASH ora si aprono in DV Player, gli stream che richiedono intestazioni HTTP partono, e gli episodi visti fino alla fine vengono segnati come visti. **Audio più affidabile:** se il decoder audio del dispositivo si blocca, il video riparte da solo con quello dell'app. **Corretto:** i film Dolby Vision con la traccia video che ha un nome (frequente nei remux) non partivano. Ora partono. Se un video non si può leggere, adesso compare un messaggio con la causa. Streaming più tollerante con i server lenti. **Audio olografico 7.1 per cuffie.**
+> - 🇬🇧 **Better Nuvio support:** HLS/DASH links now open in DV Player, streams that need HTTP headers play, and episodes watched to the end are marked as watched. **More reliable audio:** when the device audio decoder fails, the video restarts by itself with the app's one. **Fixed:** Dolby Vision movies whose video track has a name (common in remuxes) did not start. They do now. When a video can't be read, a message now tells why. More tolerant streaming with slow servers. **7.1 virtual surround for headphones.**
 
 ---
 
@@ -28,7 +28,7 @@ DV Player converte il video **mentre lo riproduce**, senza file temporanei e sen
 - riscrive ogni RPU Dolby Vision come RPU profilo 8.1 (come `dovi_tool -m 2 convert --discard`: il MEL viene convertito senza perdite, il FEL perde lo strato di miglioramento),
 - presenta il video al decoder del dispositivo come Dolby Vision 8.1.
 
-Funziona anche con lo streaming: per esempio da **Emby / Jellyfin / Plex** in *Direct Play* (il file MKV originale, senza transcodifica) oppure da **Stremio**, e in generale da qualsiasi app che permetta di aprire i video con un lettore esterno. Il consumo di processore è trascurabile.
+Funziona anche con lo streaming: per esempio da **Emby / Jellyfin / Plex** in *Direct Play* (il file MKV originale, senza transcodifica) oppure da **Stremio** e **Nuvio**, e in generale da qualsiasi app che permetta di aprire i video con un lettore esterno. Il consumo di processore è trascurabile.
 
 In più DV Player usa sempre il **decoder Dolby Vision** per i video Dolby Vision, anche quando il dispositivo dichiara capacità inferiori a quelle reali (per esempio "P8 FHD 30" su un tablet che riproduce senza problemi il 4K). Just Player 0.219 in questi casi riproduce il 4K Dolby Vision in semplice HDR10.
 
@@ -49,9 +49,11 @@ Con qualsiasi cuffia o auricolare (a filo, USB-C o Bluetooth) DV Player può far
 
 DV Player si installa accanto a Just Player, senza sostituirlo.
 
-### Uso con Emby, Jellyfin, Plex, Stremio e altre app
-1. Nelle impostazioni dell'app (Emby, Jellyfin, Plex, Stremio…) scegli di riprodurre i video con un **lettore esterno**. Con Emby, Jellyfin e Plex attiva anche la riproduzione diretta (*Direct Play*), così arriva il file originale senza transcodifica.
-2. Quando avvii un film, scegli **DV Player**.
+### Uso con Emby, Jellyfin, Plex, Stremio, Nuvio e altre app
+1. Nelle impostazioni dell'app (Emby, Jellyfin, Plex, Stremio, Nuvio…) scegli di riprodurre i video con un **lettore esterno**. Con Emby, Jellyfin e Plex attiva anche la riproduzione diretta (*Direct Play*), così arriva il file originale senza transcodifica.
+2. Quando avvii un film, scegli **DV Player** (tocca *Sempre* per non doverlo scegliere ogni volta).
+
+**Nuvio** (telefono e Android TV): *Impostazioni → Riproduzione → Player → Esterno*. Attiva anche *Invia i sottotitoli al player esterno* se vuoi i sottotitoli degli add-on. DV Player riceve titolo, sottotitoli, punto di ripresa e intestazioni dello stream, e alla chiusura restituisce a Nuvio il punto raggiunto: la cronologia e il "continua a guardare" restano aggiornati.
 
 ### Impostazioni
 Avvia un video, tocca lo schermo e **tieni premuta** l'icona dell'ingranaggio ⚙️ in basso a destra. In fondo all'elenco:
@@ -84,7 +86,7 @@ DV Player converts the video **while playing it**, with no temporary files and n
 - every Dolby Vision RPU is rewritten as a profile 8.1 RPU (like `dovi_tool -m 2 convert --discard`: MEL is converted losslessly, FEL loses its enhancement layer),
 - the video is handed to the device decoder as Dolby Vision 8.1.
 
-It also works when streaming, e.g. from **Emby / Jellyfin / Plex** with *Direct Play* (original MKV file, no transcoding) or from **Stremio**, and in general from any app that can open videos in an external player. CPU usage is negligible.
+It also works when streaming, e.g. from **Emby / Jellyfin / Plex** with *Direct Play* (original MKV file, no transcoding) or from **Stremio** and **Nuvio**, and in general from any app that can open videos in an external player. CPU usage is negligible.
 
 DV Player also always uses the **Dolby Vision decoder** for Dolby Vision videos, even when the device declares lower capabilities than it actually has (e.g. "P8 FHD 30" on a tablet that plays 4K just fine). In that case Just Player 0.219 plays 4K Dolby Vision as plain HDR10.
 
@@ -105,9 +107,11 @@ With any headphones or earphones (wired, USB-C or Bluetooth) DV Player can make 
 
 DV Player installs next to Just Player, it does not replace it.
 
-### Usage with Emby, Jellyfin, Plex, Stremio and other apps
-1. In the app settings (Emby, Jellyfin, Plex, Stremio…) choose to play videos with an **external player**. With Emby, Jellyfin and Plex also enable *Direct Play*, so the original file is streamed without transcoding.
-2. When you start a movie, pick **DV Player**.
+### Usage with Emby, Jellyfin, Plex, Stremio, Nuvio and other apps
+1. In the app settings (Emby, Jellyfin, Plex, Stremio, Nuvio…) choose to play videos with an **external player**. With Emby, Jellyfin and Plex also enable *Direct Play*, so the original file is streamed without transcoding.
+2. When you start a movie, pick **DV Player** (tap *Always* so you don't have to pick it every time).
+
+**Nuvio** (phone and Android TV): *Settings → Playback → Player → External*. Also enable *Forward subtitles to external player* if you want the add-on subtitles. DV Player receives the title, subtitles, resume point and stream headers, and when it closes it hands the reached position back to Nuvio, so history and "continue watching" stay up to date.
 
 ### Settings
 Start a video, tap the screen and **long press** the ⚙️ gear icon at the bottom right. At the end of the list:

@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="google-site-verification" content="H_SW_BH1QTQPzcBBFSoRRxtWdXcuozUTGmSphj1L4BM" />
 <title>DV Player for Android – Dolby Vision profile 7 to 8.1 and HDR10+ video player</title>
-<meta name="description" content="Free, open source Android video player that plays Dolby Vision profile 7 (UHD Blu-ray remux, MEL/FEL) in real Dolby Vision on phones and tablets by converting it to profile 8.1 in real time, converts Dolby Vision to HDR10+ on Samsung and Pixel devices and adds 7.1 virtual surround for headphones. External player for Emby, Jellyfin, Plex and Stremio.">
-<meta name="keywords" content="Dolby Vision profile 7, Dolby Vision profile 8.1, FEL, MEL, HDR10+, Android video player, Emby external player, Jellyfin, Plex, Stremio, MKV, UHD Blu-ray remux, dovi_tool, Just Player">
+<meta name="description" content="Free, open source Android video player that plays Dolby Vision profile 7 (UHD Blu-ray remux, MEL/FEL) in real Dolby Vision on phones and tablets by converting it to profile 8.1 in real time, converts Dolby Vision to HDR10+ on Samsung and Pixel devices and adds 7.1 virtual surround for headphones. External player for Emby, Jellyfin, Plex, Stremio and Nuvio.">
+<meta name="keywords" content="Dolby Vision profile 7, Dolby Vision profile 8.1, FEL, MEL, HDR10+, Android video player, Emby external player, Jellyfin, Plex, Stremio, Nuvio, MKV, UHD Blu-ray remux, dovi_tool, Just Player">
 <link rel="canonical" href="https://imperatore31.github.io/JustPlayerDV/">
 <link rel="icon" type="image/png" href="assets/favicon.png">
 <meta property="og:type" content="website">
@@ -79,6 +79,7 @@
 <section>
   <h2>What's new</h2>
   <ul>
+    <li><strong>Better Nuvio support:</strong> HLS/DASH links open in DV Player, streams that need HTTP headers play, and episodes watched to the end are marked as watched.</li>
     <li><strong>More reliable audio:</strong> when the device audio decoder fails on a file, the video restarts by itself with the app's audio decoder.</li>
     <li><strong>Fixed:</strong> Dolby Vision movies whose video track has a name (common in remuxes) did not start. They play now.</li>
     <li><strong>Clear error messages:</strong> when a video can't be read, the player says why instead of stopping without a word.</li>
@@ -96,7 +97,7 @@
     <div class="card"><h3>Dolby Vision → HDR10+ (experimental)</h3><p>On devices without Dolby Vision but with HDR10+ (Samsung, Google Pixel), Dolby Vision metadata becomes HDR10+ dynamic metadata, scene by scene. Hybrid files keep their original HDR10+.</p></div>
     <div class="card"><h3>TV style HDR label</h3><p>When a video starts, a translucent label shows what is really playing: Dolby Vision 8, Dolby Vision 8 (7MEL) or (7FEL) for converted profile 7, HDR10+ original, HDR10+ converted, HDR10 or HLG.</p></div>
     <div class="card"><h3>7.1 virtual surround for headphones</h3><p>With any wired, USB-C or Bluetooth headphones, stereo and 5.1/7.1 soundtracks (AC3, E-AC3, DTS, TrueHD…) play from virtual speakers around you, with the dialogue coming from the screen. Tap the surround button to compare with the original sound.</p></div>
-    <div class="card"><h3>Works with your media server</h3><p>Use it as the external player of Emby, Jellyfin, Plex or Stremio (Direct Play), or open local MKV/MP4 files.</p></div>
+    <div class="card"><h3>Works with your media server</h3><p>Use it as the external player of Emby, Jellyfin, Plex, Stremio or Nuvio (Direct Play), or open local MKV/MP4 files.</p></div>
     <div class="card"><h3>Built-in diagnostics</h3><p>Pause a Dolby Vision video to see the decoder in use, the real playback mode and the conversion counters.</p></div>
   </div>
 </section>
@@ -110,7 +111,7 @@
   <ol>
     <li>On your Android device open the <a href="https://github.com/imperatore31/JustPlayerDV/releases/latest">latest release</a> and download <code>DVPlayer-….apk</code>.</li>
     <li>Open the file and allow installing apps from your browser if Android asks.</li>
-    <li>In Emby, Jellyfin, Plex or Stremio choose an external player, enable Direct Play, and pick <strong>DV Player</strong> when a movie starts.</li>
+    <li>In Emby, Jellyfin, Plex, Stremio or Nuvio choose an external player, enable Direct Play, and pick <strong>DV Player</strong> when a movie starts.</li>
   </ol>
   <p class="note">Settings: start a video, tap the screen and long press the ⚙️ gear icon. DV Player installs next to Just Player and updates install over the previous version.</p>
 </section>
@@ -137,9 +138,9 @@
     <li><strong>Dolby Vision → HDR10+ (sperimentale)</strong> per i dispositivi senza Dolby Vision, come Samsung e Google Pixel. I file ibridi mantengono il loro HDR10+ originale.</li>
     <li><strong>Etichetta in stile TV</strong> all'avvio del video: Dolby Vision 8, Dolby Vision 8 (7MEL) o (7FEL) per il profilo 7 convertito, HDR10+ original, HDR10+ converted, HDR10 o HLG.</li>
     <li><strong>Audio olografico 7.1 per cuffie</strong>: con qualsiasi cuffia a filo, USB-C o Bluetooth, lo stereo e il 5.1/7.1 (AC3, E-AC3, DTS, TrueHD…) arrivano da casse virtuali intorno a te, con i dialoghi dallo schermo.</li>
-    <li><strong>Lettore esterno</strong> per Emby, Jellyfin, Plex e Stremio (Direct Play).</li>
+    <li><strong>Lettore esterno</strong> per Emby, Jellyfin, Plex, Stremio e Nuvio (Direct Play).</li>
   </ul>
-  <p><strong>Novità:</strong> se il decoder audio del dispositivo si blocca, il video riparte da solo con quello dell'app; ora partono anche i film Dolby Vision con la traccia video che ha un nome (frequente nei remux); se un video non si può leggere compare un messaggio con la causa; streaming più tollerante con i server lenti; audio olografico 7.1 per cuffie.</p>
+  <p><strong>Novità:</strong> compatibilità con Nuvio migliorata (link HLS/DASH, stream con intestazioni HTTP, episodi segnati come visti); se il decoder audio del dispositivo si blocca, il video riparte da solo con quello dell'app; ora partono anche i film Dolby Vision con la traccia video che ha un nome (frequente nei remux); se un video non si può leggere compare un messaggio con la causa; streaming più tollerante con i server lenti; audio olografico 7.1 per cuffie.</p>
   <p><strong>Installazione:</strong> dal dispositivo Android apri l'<a href="https://github.com/imperatore31/JustPlayerDV/releases/latest">ultima versione</a>, scarica il file <code>DVPlayer-….apk</code> e aprilo. Le impostazioni si aprono tenendo premuta l'icona dell'ingranaggio ⚙️ durante un video.</p>
   <p>Se DV Player ti è utile puoi sostenerlo con una <a href="https://paypal.me/imperatore31">donazione su PayPal</a>. Hai provato DV Player sul tuo dispositivo? <a href="https://github.com/imperatore31/JustPlayerDV/issues/new?template=device_report.yml">Facci sapere com'è andata</a>.</p>
 </section>

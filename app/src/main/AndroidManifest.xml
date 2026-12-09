@@ -91,6 +91,11 @@
                 <data android:scheme="https" />
 
                 <data android:mimeType="video/*" />
+                <!-- HLS and DASH links (e.g. from Nuvio); types are matched case-sensitively -->
+                <data android:mimeType="application/x-mpegURL" />
+                <data android:mimeType="application/x-mpegurl" />
+                <data android:mimeType="application/vnd.apple.mpegurl" />
+                <data android:mimeType="application/dash+xml" />
 
                 <data android:mimeType="application/x-subrip" />
                 <data android:mimeType="text/plain" /> <!-- .srt & Solid Explorer -->
