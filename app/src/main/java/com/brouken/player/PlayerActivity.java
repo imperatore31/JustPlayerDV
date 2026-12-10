@@ -1320,9 +1320,12 @@ public class PlayerActivity extends Activity {
                 ? DoviSampleConverter.Mode.HDR10_PLUS
                 : mPrefs.convertDV7ToP81 ? DoviSampleConverter.Mode.PROFILE_8_1 : null;
         // (with no conversion the wrapper only looks for HDR10+ metadata, for the HDR format badge)
-        final ExtractorsFactory extractorsFactory = doviMode != null || mPrefs.hdrBadge || mPrefs.dvDiagnostics
-                ? new DoviConvertingExtractorsFactory(defaultExtractorsFactory, doviMode)
-                : defaultExtractorsFactory;
+        // Last, a check of what the link returned when it is not a media file: a playlist without
+        // extension (played again as HLS/DASH, see maybePlayAsPlaylist) or a web page
+        final ExtractorsFactory extractorsFactory = new ContentSniffingExtractorsFactory(
+                doviMode != null || mPrefs.hdrBadge || mPrefs.dvDiagnostics
+                        ? new DoviConvertingExtractorsFactory(defaultExtractorsFactory, doviMode)
+                        : defaultExtractorsFactory);
         MediaCodecUtil.setMapDV7ToHevc(mPrefs.mapDV7ToHevc);
         // Headphone virtual surround: an audio processor in the audio sink
         unregisterAudioDeviceCallback();
@@ -2088,6 +2091,9 @@ public class PlayerActivity extends Activity {
             if (error instanceof ExoPlaybackException) {
                 final ExoPlaybackException exoPlaybackException = (ExoPlaybackException) error;
                 if (exoPlaybackException.type == ExoPlaybackException.TYPE_SOURCE) {
+                    if (maybePlayAsPlaylist(exoPlaybackException)) {
+                        return;
+                    }
                     // The file or stream could not be read: say why instead of stopping silently
                     releasePlayer(false);
                     if (controllerVisible && controllerVisibleFully) {
@@ -2136,6 +2142,40 @@ public class PlayerActivity extends Activity {
             Utils.showText(playerView, getString(R.string.audio_decoder_fallback, decoder), 4000);
         });
         return true;
+    }
+
+    /**
+     * The link returned an HLS, DASH or SmoothStreaming playlist although its address and type
+     * did not say so (e.g. a streaming add-on link without extension, sent as a generic video):
+     * it is opened again as that playlist, from the same position.
+     *
+     * @return whether the player is being restarted
+     */
+    private boolean maybePlayAsPlaylist(ExoPlaybackException error) {
+        final ContentSniffingExtractorsFactory.UnexpectedContentException content = findUnexpectedContent(error);
+        if (content == null || content.mimeType == null || mPrefs.mediaUri == null
+                || content.mimeType.equals(mPrefs.mediaType)) {
+            return false;
+        }
+        Log.i("DVPlayer", "The link is a playlist (" + content.mimeType + "), opening it again as such");
+        mPrefs.updateMediaType(content.mimeType);
+        playerView.post(() -> {
+            restorePlayState = true;
+            releasePlayer(false);
+            initializePlayer();
+        });
+        return true;
+    }
+
+    @Nullable
+    private static ContentSniffingExtractorsFactory.UnexpectedContentException findUnexpectedContent(Throwable error) {
+        Throwable cause = error;
+        for (int depth = 0; cause != null && depth < 8; depth++, cause = cause.getCause()) {
+            if (cause instanceof ContentSniffingExtractorsFactory.UnexpectedContentException) {
+                return (ContentSniffingExtractorsFactory.UnexpectedContentException) cause;
+            }
+        }
+        return null;
     }
 
     private void enableRotation() {
@@ -2436,7 +2476,9 @@ public class PlayerActivity extends Activity {
     void showError(ExoPlaybackException error) {
         String errorGeneral = error.getLocalizedMessage();
         if (error.type == ExoPlaybackException.TYPE_SOURCE) {
-            errorGeneral = getString(R.string.error_source);
+            final ContentSniffingExtractorsFactory.UnexpectedContentException content = findUnexpectedContent(error);
+            errorGeneral = getString(content != null && content.mimeType == null
+                    ? R.string.error_not_a_video : R.string.error_source);
         }
         // Error code and the chain of causes: enough to tell a network timeout from a server error
         // or a file that can't be read

@@ -2,6 +2,7 @@
 <resources>
     <string name="error_files_missing">L’applicazione File è disabilitata o mancante</string>
     <string name="error_source">Impossibile leggere il video (problema di rete o del file): tocca Dettagli per sapere perché</string>
+    <string name="error_not_a_video">Il link non ha restituito un video (per esempio una pagina d\'errore: il link potrebbe essere scaduto o richiedere un accesso): tocca Dettagli per vedere cosa ha inviato il server</string>
     <string name="audio_decoder_fallback">Il decoder audio del dispositivo (%1$s) non funziona: uso il decoder audio dell\'app</string>
     <string name="error_details">Dettagli</string>
     <string name="open_subtitles">Carica i sottotitoli</string>

@@ -308,6 +308,14 @@ class Prefs {
         }
     }
 
+    /** The type of the current media, found out while playing it (e.g. a playlist without extension). */
+    public void updateMediaType(final String type) {
+        mediaType = type;
+        if (persistentMode) {
+            mSharedPreferences.edit().putString(PREF_KEY_MEDIA_TYPE, type).apply();
+        }
+    }
+
     public void updateSubtitle(final Uri uri) {
         subtitleUri = uri;
         subtitleTrackId = null;
