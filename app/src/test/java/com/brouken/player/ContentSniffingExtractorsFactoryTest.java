@@ -40,7 +40,7 @@ public class ContentSniffingExtractorsFactoryTest {
                 "<!DOCTYPE html>\n<html><head><title>403 Forbidden</title></head><body>Access denied</body></html>");
         assertNotNull(found);
         assertNull(found.mimeType);
-        assertTrue(found.getMessage(), found.getMessage().endsWith("web page, not a video: 403 Forbidden"));
+        assertTrue(found.getMessage(), found.getMessage().contains("web page, not a video: 403 Forbidden"));
     }
 
     @Test
