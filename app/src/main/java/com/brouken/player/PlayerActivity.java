@@ -46,6 +46,7 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.SurfaceView;
 import android.view.View;
+import android.view.WindowManager;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowInsets;
@@ -1389,6 +1390,9 @@ public class PlayerActivity extends Activity {
         if (doviMode != null || mPrefs.dvDiagnostics || mPrefs.hdrBadge) {
             player.addAnalyticsListener(new DoviDiagnostics(mPrefs.dvDiagnostics, mPrefs.hdrBadge));
         }
+        if (mPrefs.hdrBrightness) {
+            player.addAnalyticsListener(new HdrBrightness());
+        }
 
         youTubeOverlay.player(player);
         playerView.setPlayer(player);
@@ -1720,6 +1724,43 @@ public class PlayerActivity extends Activity {
             }
             showDoviDiagnostics(format, decoder);
         }
+    }
+
+    /**
+     * HDR video (HDR10, HDR10+, HLG, Dolby Vision) at brightness {@link #HDR_BRIGHTNESS_LEVEL} of
+     * 30, other video with the system automatic brightness. The gesture still changes it while
+     * playing.
+     */
+    private class HdrBrightness implements AnalyticsListener {
+        @Nullable
+        private Boolean appliedHdr;
+
+        @Override
+        public void onVideoInputFormatChanged(@NonNull EventTime eventTime, @NonNull Format format,
+                                              @Nullable DecoderReuseEvaluation decoderReuseEvaluation) {
+            final boolean hdr = isHdrVideo(format);
+            // Same kind of video (e.g. another quality of a stream): keep what the user set by hand
+            if (mBrightnessControl == null || (appliedHdr != null && appliedHdr == hdr)) {
+                return;
+            }
+            appliedHdr = hdr;
+            mBrightnessControl.currentBrightnessLevel = hdr ? HDR_BRIGHTNESS_LEVEL : -1;
+            mBrightnessControl.setScreenBrightness(hdr
+                    ? mBrightnessControl.levelToBrightness(HDR_BRIGHTNESS_LEVEL)
+                    : WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE);
+        }
+    }
+
+    private static final int HDR_BRIGHTNESS_LEVEL = 28;
+
+    /** Whether the video is HDR: Dolby Vision, HDR10+, HDR10 (PQ) or HLG. */
+    private static boolean isHdrVideo(Format format) {
+        if (MimeTypes.VIDEO_DOLBY_VISION.equals(format.sampleMimeType)
+                || DoviConvertingExtractorsFactory.isHdr10PlusFormat(format)) {
+            return true;
+        }
+        return format.colorInfo != null && (format.colorInfo.colorTransfer == C.COLOR_TRANSFER_ST2084
+                || format.colorInfo.colorTransfer == C.COLOR_TRANSFER_HLG);
     }
 
     @Nullable

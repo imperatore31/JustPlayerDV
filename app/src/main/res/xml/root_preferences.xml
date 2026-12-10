@@ -134,6 +134,12 @@
             app:title="@string/pref_hdr_badge" />
 
         <SwitchPreferenceCompat
+            app:key="hdrBrightness"
+            app:defaultValue="true"
+            app:summary="@string/pref_hdr_brightness_summary"
+            app:title="@string/pref_hdr_brightness" />
+
+        <SwitchPreferenceCompat
             app:key="dvDiagnostics"
             app:defaultValue="false"
             app:summary="@string/pref_dv_diagnostics_summary"

@@ -94,6 +94,8 @@
     <string name="dv_diag_format_plain">Video: %1$s, %2$dx%3$d, %4$s fps</string>
     <string name="pref_hdr_badge">Mostra il formato HDR (stile TV)</string>
     <string name="pref_hdr_badge_summary">All\'avvio di un video mostra per qualche secondo in alto a sinistra il suo formato: Dolby Vision, HDR10+ originale o convertito, HDR10, HLG</string>
+    <string name="pref_hdr_brightness">Luminosità per l\'HDR</string>
+    <string name="pref_hdr_brightness_summary">I video HDR (HDR10, HDR10+, HLG, Dolby Vision) partono con la luminosità a 28 su 30, gli altri con la luminosità automatica. Durante la visione puoi sempre cambiarla con il gesto</string>
     <string name="pref_audio_header">Audio olografico (cuffie)</string>
     <string name="pref_virtual_surround">Audio olografico per cuffie</string>
     <string name="pref_virtual_surround_summary">Riproduce l\'audio con casse virtuali in una stanza virtuale, davanti e intorno a te, con i dialoghi che arrivano dallo schermo: stereo, 5.1 e 7.1. Funziona con qualsiasi cuffia a filo, USB o Bluetooth; disattiva l\'audio spaziale del telefono e delle cuffie. Nel player tocca il pulsante per confrontare con l\'audio originale, tienilo premuto per regolarlo a orecchio.</string>
