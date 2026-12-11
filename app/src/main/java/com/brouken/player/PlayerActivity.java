@@ -1339,8 +1339,11 @@ public class PlayerActivity extends Activity {
             // Prefer the multichannel tracks even without a spatializer: they are rendered here
             trackSelector.setParameters(trackSelector.buildUponParameters()
                     .setConstrainAudioChannelCountToDeviceCapabilities(false));
-            registerAudioDeviceCallback();
         }
+        // Multichannel audio is mixed to stereo on the built-in speakers (DoviRenderersFactory):
+        // watch the outputs to play it again with every channel when headphones are connected
+        speakerRouteAtStart = AudioRoutes.isBuiltInSpeakerRoute(this);
+        registerAudioDeviceCallback();
         buttonVirtualSurround.setVisibility(virtualSurround != null ? View.VISIBLE : View.GONE);
         updateButtonVirtualSurround();
         // DoviRenderersFactory: use the Dolby Vision decoder for Dolby Vision content even when it
@@ -1590,6 +1593,9 @@ public class PlayerActivity extends Activity {
     }
 
     private void onAudioDevicesChanged() {
+        // The media route follows the new outputs a moment later
+        playerView.removeCallbacks(audioRouteCheck);
+        playerView.postDelayed(audioRouteCheck, 700);
         if (virtualSurround == null) {
             return;
         }
@@ -1599,6 +1605,34 @@ public class PlayerActivity extends Activity {
             updateButtonVirtualSurround();
         }
     }
+
+    /** Whether the audio played through the built-in speakers when the player was set up. */
+    private boolean speakerRouteAtStart;
+
+    /**
+     * Multichannel audio started on the built-in speakers is decoded / mixed as stereo, and on
+     * other outputs keeps every channel (see DoviRenderersFactory). When the output changes during
+     * playback the player is set up again from the same point: to the speakers for the stereo mix
+     * (the dialogue in the middle), to headphones only for virtual surround, which needs every
+     * channel. Headphones without virtual surround play stereo anyway.
+     */
+    private final Runnable audioRouteCheck = () -> {
+        if (player == null || !alive) {
+            return;
+        }
+        final boolean speaker = AudioRoutes.isBuiltInSpeakerRoute(this);
+        if (speaker == speakerRouteAtStart) {
+            return;
+        }
+        speakerRouteAtStart = speaker;
+        final Format audioFormat = player.getAudioFormat();
+        if (audioFormat == null || audioFormat.channelCount <= 2 || (!speaker && virtualSurround == null)) {
+            return;
+        }
+        Log.i("DVPlayer", "Audio output changed (built-in speakers: " + speaker + "), setting up the player again");
+        releasePlayer();
+        initializePlayer();
+    };
 
     private void updateButtonVirtualSurround() {
         if (buttonVirtualSurround == null) {
