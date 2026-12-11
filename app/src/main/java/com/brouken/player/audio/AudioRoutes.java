@@ -95,7 +95,6 @@ public final class AudioRoutes {
             case AudioDeviceInfo.TYPE_BUILTIN_EARPIECE:
             case AudioDeviceInfo.TYPE_TELEPHONY:
             case AudioDeviceInfo.TYPE_BUS:
-            case AudioDeviceInfo.TYPE_ECHO_REFERENCE:
                 return true;
             default:
                 return false;
