@@ -132,6 +132,16 @@ public class SettingsActivity extends AppCompatActivity {
                 }
             }
 
+            // Experimental FEL test: needs MediaStore output and P010 encoding (Android 10+)
+            Preference preferenceFelTest = findPreference("felTest");
+            if (preferenceFelTest != null && Build.VERSION.SDK_INT >= 29) {
+                preferenceFelTest.setVisible(true);
+                preferenceFelTest.setOnPreferenceClickListener(preference -> {
+                    startActivity(new android.content.Intent(requireContext(), FelTestActivity.class));
+                    return true;
+                });
+            }
+
             Preference preferenceAutoPiP = findPreference("autoPiP");
             if (preferenceAutoPiP != null) {
                 preferenceAutoPiP.setEnabled(Utils.isPiPSupported(this.getContext()));

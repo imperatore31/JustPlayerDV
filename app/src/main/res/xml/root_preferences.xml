@@ -145,6 +145,12 @@
             app:summary="@string/pref_dv_diagnostics_summary"
             app:title="@string/pref_dv_diagnostics" />
 
+        <Preference
+            app:key="felTest"
+            app:isPreferenceVisible="false"
+            app:summary="@string/pref_fel_test_summary"
+            app:title="@string/pref_fel_test" />
+
     </PreferenceCategory>
 
 </PreferenceScreen>
