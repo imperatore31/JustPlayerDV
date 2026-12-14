@@ -14,6 +14,7 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.view.Surface;
 
+import androidx.annotation.Nullable;
 import androidx.annotation.RequiresApi;
 
 import java.nio.ByteBuffer;
@@ -30,7 +31,11 @@ import java.util.Locale;
  * extension (no RGB conversion), the RPU mapping and the enhancement layer residual are applied as
  * described in {@link FelComposerParams}, and the result is written as a P010 picture (10-bit
  * Y plane + interleaved CbCr plane, values in the upper 10 bits of each 16-bit sample) into two
- * RGBA8 render targets whose bytes are exactly the P010 layout. They are then read back.
+ * RGBA8 render targets whose bytes are exactly the P010 layout. They are then read back, or, when
+ * the composer draws into an encoder input surface, converted to 10-bit RGB on that surface.
+ *
+ * <p>A third surface lets a decoder show a picture of the encoded result, to compare it with the
+ * composed one at a few points.
  *
  * <p>All methods must be called on the thread that created the composer.
  */
@@ -42,7 +47,12 @@ public final class FelGlComposer {
         void write(ByteBuffer yPlane, int yRowBytes, ByteBuffer uvPlane, int uvRowBytes) throws Exception;
     }
 
-    private static final int PROBES = 64;
+    /** Number of points of {@link #probe}, {@link #readComposedCodes} and {@link #readCheckCodes}. */
+    static final int PROBES = 64;
+
+    private static final int EGL_RECORDABLE_ANDROID = 0x3142;
+    private static final int EGL_GL_COLORSPACE_KHR = 0x309D;
+    private static final int EGL_GL_COLORSPACE_BT2020_PQ_EXT = 0x3340;
 
     private static final String VERTEX_SHADER = "#version 300 es\n"
             + "void main() {\n"
@@ -247,6 +257,42 @@ public final class FelGlComposer {
             + "  }\n"
             + "}\n";
 
+    /** Y, Cb, Cr codes of the picture on the check surface (bound as uBl) at the probe points. */
+    private static final String CHECK_MAIN = "layout(location = 0) out uvec4 outValue;\n"
+            + "void main() {\n"
+            + "  int i = int(gl_FragCoord.x);\n"
+            + "  ivec2 p = ivec2((i * 7919 + 13) % int(uBlGeom.x), (i * 104729 + 7) % int(uBlGeom.y));\n"
+            + "  vec2 c = blChroma(p / 2);\n"
+            + "  outValue = uvec4(uint(blLuma(p)), uint(c.x), uint(c.y), 0u);\n"
+            + "}\n";
+
+    /**
+     * Draws the composed P010 picture as 10-bit R'G'B' (BT.2020 non-constant luminance, limited range
+     * YCbCr to full range RGB, PQ kept) for an encoder that converts it back to YCbCr. Chroma is
+     * repeated over its 2x2 block so that the encoder gets the same chroma back whether it averages
+     * or picks one of the four.
+     */
+    private static final String CONVERT_SHADER = "#version 300 es\n"
+            + "precision highp float;\n"
+            + "precision highp int;\n"
+            + "uniform highp sampler2D uY;\n"
+            + "uniform highp sampler2D uUV;\n"
+            + "uniform int uHeight;\n"
+            + "out vec4 outColor;\n"
+            + "float code(vec2 b) { vec2 v = floor(b * 255.0 + 0.5); return floor((v.x + v.y * 256.0) / 64.0); }\n"
+            + "void main() {\n"
+            + "  ivec2 f = ivec2(gl_FragCoord.xy);\n"
+            + "  int row = uHeight - 1 - f.y;\n"
+            + "  vec4 yt = texelFetch(uY, ivec2(f.x >> 1, row), 0);\n"
+            + "  float y = code((f.x & 1) == 0 ? yt.xy : yt.zw);\n"
+            + "  vec4 ct = texelFetch(uUV, ivec2(f.x >> 1, row >> 1), 0);\n"
+            + "  float yn = (y - 64.0) / 876.0;\n"
+            + "  float cb = (code(ct.xy) - 512.0) / 896.0;\n"
+            + "  float cr = (code(ct.zw) - 512.0) / 896.0;\n"
+            + "  vec3 rgb = vec3(yn + 1.4746 * cr, yn - 0.16455 * cb - 0.57135 * cr, yn + 1.8814 * cb);\n"
+            + "  outColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);\n"
+            + "}\n";
+
     private final int width;
     private final int height;
     private final int elWidth;
@@ -272,10 +318,20 @@ public final class FelGlComposer {
     private long blTimestampNs;
     private long elTimestampNs;
 
+    private final boolean drawsToOutput;
+    private String outputDescription = "read back";
+    private boolean checkFrameAvailable;
+    private int checkTexture;
+    private SurfaceTexture checkSurfaceTexture;
+    private Surface checkSurface;
+    private final float[] checkMatrix = new float[16];
+
     private int yProgram;
     private int uvProgram;
     private int calibrationProgram;
     private int probeProgram;
+    private int checkProgram;
+    private int convertProgram;
     private int vertexArray;
     private int paramTexture;
     private final float[] paramArray = new float[FelComposerParams.TEXTURE_WIDTH * FelComposerParams.TEXTURE_HEIGHT * 4];
@@ -293,14 +349,23 @@ public final class FelGlComposer {
     private String renderer = "";
 
     public FelGlComposer(int width, int height, int elWidth, int elHeight) throws Exception {
+        this(width, height, elWidth, elHeight, null);
+    }
+
+    /**
+     * @param outputSurface if not null (an encoder input surface), {@link #renderToOutput} draws the
+     *     composed pictures on it as 10-bit RGB
+     */
+    public FelGlComposer(int width, int height, int elWidth, int elHeight, @Nullable Surface outputSurface) throws Exception {
         this.width = width;
         this.height = height;
         this.elWidth = elWidth;
         this.elHeight = elHeight;
+        this.drawsToOutput = outputSurface != null;
         if ((width & 1) != 0 || (height & 1) != 0) {
             throw new IllegalArgumentException("Odd picture size " + width + "x" + height);
         }
-        setUpEgl();
+        setUpEgl(outputSurface);
         final String extensions = GLES20.glGetString(GLES20.GL_EXTENSIONS);
         renderer = GLES20.glGetString(GLES20.GL_RENDERER) + " / " + GLES20.glGetString(GLES20.GL_VERSION);
         if (extensions == null || !extensions.contains("GL_EXT_YUV_target")) {
@@ -330,11 +395,24 @@ public final class FelGlComposer {
         }, handler);
         blSurface = new Surface(blSurfaceTexture);
         elSurface = new Surface(elSurfaceTexture);
+        checkTexture = createExternalTexture();
+        checkSurfaceTexture = new SurfaceTexture(checkTexture);
+        checkSurfaceTexture.setOnFrameAvailableListener(st -> {
+            synchronized (frameLock) {
+                checkFrameAvailable = true;
+                frameLock.notifyAll();
+            }
+        }, handler);
+        checkSurface = new Surface(checkSurfaceTexture);
 
         yProgram = createProgram(COMMON + Y_MAIN);
         uvProgram = createProgram(COMMON + UV_MAIN);
         calibrationProgram = createProgram(COMMON + CALIBRATION_MAIN);
         probeProgram = createProgram(COMMON + PROBE_MAIN);
+        checkProgram = createProgram(COMMON + CHECK_MAIN);
+        if (drawsToOutput) {
+            convertProgram = createProgram(CONVERT_SHADER);
+        }
 
         final int[] ids = new int[1];
         GLES30.glGenVertexArrays(1, ids, 0);
@@ -366,6 +444,16 @@ public final class FelGlComposer {
 
     public Surface getEnhancementLayerSurface() {
         return elSurface;
+    }
+
+    /** Surface for a decoder showing a picture to compare with {@link #readCheckCodes}. */
+    public Surface getCheckSurface() {
+        return checkSurface;
+    }
+
+    /** How the pictures leave the GPU (EGL configuration of the output surface), for the report. */
+    public String getOutputDescription() {
+        return outputDescription;
     }
 
     public long getBaseLayerTimestampUs() {
@@ -403,6 +491,28 @@ public final class FelGlComposer {
         return true;
     }
 
+    /**
+     * Waits for the frame rendered on the check surface and latches it.
+     *
+     * @return false on timeout
+     */
+    public boolean awaitCheckFrame(long timeoutMs) throws InterruptedException {
+        final long deadline = System.nanoTime() + timeoutMs * 1_000_000L;
+        synchronized (frameLock) {
+            while (!checkFrameAvailable) {
+                final long left = (deadline - System.nanoTime()) / 1_000_000L;
+                if (left <= 0) {
+                    return false;
+                }
+                frameLock.wait(left);
+            }
+            checkFrameAvailable = false;
+        }
+        checkSurfaceTexture.updateTexImage();
+        checkSurfaceTexture.getTransformMatrix(checkMatrix);
+        return true;
+    }
+
     /** Latches and drops a frame that only one of the two decoders rendered. */
     public void discardPendingFrames() {
         synchronized (frameLock) {
@@ -417,14 +527,25 @@ public final class FelGlComposer {
         }
     }
 
-    /** Composes the latched frames and hands the P010 planes to the sink. */
-    public void compose(FelComposerParams params, PlaneSink sink, long[] timings) throws Exception {
+    /**
+     * Composes the latched frames into the P010 render targets and, if a sink is given, reads them
+     * back and hands the P010 planes to it.
+     */
+    public void compose(FelComposerParams params, @Nullable PlaneSink sink, long[] timings) throws Exception {
         final long t0 = System.nanoTime();
         uploadParams(params);
-        draw(yProgram, yFramebuffer, width / 2, height);
-        draw(uvProgram, uvFramebuffer, width / 2, height / 2);
+        draw(yProgram, yFramebuffer, width / 2, height, false);
+        draw(uvProgram, uvFramebuffer, width / 2, height / 2, false);
         GLES30.glFinish();
         final long t1 = System.nanoTime();
+        if (sink == null) {
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
+            if (timings != null) {
+                timings[0] += t1 - t0;
+            }
+            checkGl("compose");
+            return;
+        }
 
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, yFramebuffer);
         GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, pixelBuffers[0]);
@@ -462,6 +583,84 @@ public final class FelGlComposer {
     }
 
     /**
+     * Draws the last composed picture on the output surface as 10-bit RGB and sends it to the
+     * encoder with the given presentation time. Can block while the encoder is busy.
+     */
+    public void renderToOutput(long presentationTimeNs) {
+        if (!drawsToOutput) {
+            throw new IllegalStateException("No output surface");
+        }
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
+        GLES30.glViewport(0, 0, width, height);
+        GLES30.glUseProgram(convertProgram);
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE3);
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, yTexture);
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE4);
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, uvTexture);
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(convertProgram, "uY"), 3);
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(convertProgram, "uUV"), 4);
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(convertProgram, "uHeight"), height);
+        GLES30.glBindVertexArray(vertexArray);
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3);
+        GLES30.glBindVertexArray(0);
+        checkGl("output");
+        EGLExt.eglPresentationTimeANDROID(display, surface, presentationTimeNs);
+        if (!EGL14.eglSwapBuffers(display, surface)) {
+            throw new IllegalStateException("eglSwapBuffers failed: EGL error 0x" + Integer.toHexString(EGL14.eglGetError()));
+        }
+    }
+
+    /** Point i of the probes, as in the shaders: {x, y}. */
+    static int[] probePoint(int i, int w, int h) {
+        return new int[]{(i * 7919 + 13) % w, (i * 104729 + 7) % h};
+    }
+
+    /** Y, Cb, Cr output codes of the last composed picture at the probe points ({@link #PROBES} x 3). */
+    public int[] readComposedCodes() {
+        final int[] codes = new int[PROBES * 3];
+        final ByteBuffer texel = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder());
+        for (int i = 0; i < PROBES; i++) {
+            final int[] p = probePoint(i, width, height);
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, yFramebuffer);
+            texel.clear();
+            GLES30.glReadPixels(p[0] / 2, p[1], 1, 1, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, texel);
+            final int b = (p[0] & 1) == 0 ? 0 : 2;
+            codes[i * 3] = ((texel.get(b) & 0xFF) | (texel.get(b + 1) & 0xFF) << 8) >> 6;
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, uvFramebuffer);
+            texel.clear();
+            GLES30.glReadPixels(p[0] / 2, p[1] / 2, 1, 1, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, texel);
+            codes[i * 3 + 1] = ((texel.get(0) & 0xFF) | (texel.get(1) & 0xFF) << 8) >> 6;
+            codes[i * 3 + 2] = ((texel.get(2) & 0xFF) | (texel.get(3) & 0xFF) << 8) >> 6;
+        }
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
+        checkGl("read composed");
+        return codes;
+    }
+
+    /**
+     * Y, Cb, Cr codes of the picture latched by {@link #awaitCheckFrame} at the probe points
+     * ({@link #PROBES} x 3), with the normalization found by {@link #calibrate}.
+     */
+    public int[] readCheckCodes() {
+        final int texture = createTexture(GLES30.GL_RGBA32UI, PROBES, 1);
+        final int framebuffer = createFramebuffer(texture);
+        draw(checkProgram, framebuffer, PROBES, 1, true);
+        final IntBuffer v = ByteBuffer.allocateDirect(PROBES * 16).order(ByteOrder.nativeOrder()).asIntBuffer();
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, framebuffer);
+        GLES30.glReadPixels(0, 0, PROBES, 1, GLES30.GL_RGBA_INTEGER, GLES30.GL_UNSIGNED_INT, v);
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
+        deleteFramebuffer(framebuffer, texture);
+        checkGl("read check");
+        final int[] codes = new int[PROBES * 3];
+        for (int i = 0; i < PROBES; i++) {
+            codes[i * 3] = v.get(i * 4);
+            codes[i * 3 + 1] = v.get(i * 4 + 1);
+            codes[i * 3 + 2] = v.get(i * 4 + 2);
+        }
+        return codes;
+    }
+
+    /**
      * Finds how the driver normalizes the sampled YUV values (code / 1023, or the 16-bit P010
      * container / 65535, ...) on the latched frames: the right scale gives whole numbers.
      */
@@ -469,7 +668,7 @@ public final class FelGlComposer {
         final int size = 64;
         final int texture = createTexture(GLES30.GL_RGBA32UI, size, size);
         final int framebuffer = createFramebuffer(texture);
-        draw(calibrationProgram, framebuffer, size, size);
+        draw(calibrationProgram, framebuffer, size, size, false);
         final IntBuffer values = ByteBuffer.allocateDirect(size * size * 16).order(ByteOrder.nativeOrder()).asIntBuffer();
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, framebuffer);
         GLES30.glReadPixels(0, 0, size, size, GLES30.GL_RGBA_INTEGER, GLES30.GL_UNSIGNED_INT, values);
@@ -537,7 +736,7 @@ public final class FelGlComposer {
         uploadParams(params);
         final int texture = createTexture(GLES30.GL_RGBA32UI, PROBES * 2, 2);
         final int framebuffer = createFramebuffer(texture);
-        draw(probeProgram, framebuffer, PROBES * 2, 2);
+        draw(probeProgram, framebuffer, PROBES * 2, 2, false);
         final IntBuffer v = ByteBuffer.allocateDirect(PROBES * 2 * 2 * 16).order(ByteOrder.nativeOrder()).asIntBuffer();
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, framebuffer);
         GLES30.glReadPixels(0, 0, PROBES * 2, 2, GLES30.GL_RGBA_INTEGER, GLES30.GL_UNSIGNED_INT, v);
@@ -615,12 +814,13 @@ public final class FelGlComposer {
                 FelComposerParams.TEXTURE_HEIGHT, GLES30.GL_RGBA, GLES30.GL_FLOAT, paramBuffer);
     }
 
-    private void draw(int program, int framebuffer, int w, int h) {
+    /** @param check sample the check surface as the base layer */
+    private void draw(int program, int framebuffer, int w, int h, boolean check) {
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, framebuffer);
         GLES30.glViewport(0, 0, w, h);
         GLES30.glUseProgram(program);
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
-        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, blTexture);
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, check ? checkTexture : blTexture);
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1);
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, elTexture);
         GLES30.glActiveTexture(GLES30.GL_TEXTURE2);
@@ -628,9 +828,10 @@ public final class FelGlComposer {
         GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uBl"), 0);
         GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uEl"), 1);
         GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uParams"), 2);
-        GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(program, "uBlMatrix"), 1, false, blMatrix, 0);
+        final float[] baseMatrix = check ? checkMatrix : blMatrix;
+        GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(program, "uBlMatrix"), 1, false, baseMatrix, 0);
         GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(program, "uElMatrix"), 1, false, elMatrix, 0);
-        final float[] bg = geometryOf(blMatrix, width, height);
+        final float[] bg = geometryOf(baseMatrix, width, height);
         final float[] eg = geometryOf(elMatrix, elWidth, elHeight);
         GLES30.glUniform4f(GLES30.glGetUniformLocation(program, "uBlGeom"), bg[0], bg[1], bg[2], bg[3]);
         GLES30.glUniform4f(GLES30.glGetUniformLocation(program, "uElGeom"), eg[0], eg[1], eg[2], eg[3]);
@@ -721,7 +922,7 @@ public final class FelGlComposer {
         }
     }
 
-    private void setUpEgl() {
+    private void setUpEgl(@Nullable Surface outputSurface) {
         display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY);
         if (display == EGL14.EGL_NO_DISPLAY) {
             throw new IllegalStateException("No EGL display");
@@ -729,6 +930,10 @@ public final class FelGlComposer {
         final int[] version = new int[2];
         if (!EGL14.eglInitialize(display, version, 0, version, 1)) {
             throw new IllegalStateException("eglInitialize failed");
+        }
+        if (outputSurface != null) {
+            setUpOutputSurface(outputSurface);
+            return;
         }
         final int[] attributes = {
                 EGL14.EGL_RED_SIZE, 8,
@@ -744,15 +949,86 @@ public final class FelGlComposer {
         if (!EGL14.eglChooseConfig(display, attributes, 0, configs, 0, 1, count, 0) || count[0] == 0) {
             throw new IllegalStateException("No EGL config for OpenGL ES 3");
         }
-        context = EGL14.eglCreateContext(display, configs[0], EGL14.EGL_NO_CONTEXT,
-                new int[]{EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE}, 0);
-        if (context == EGL14.EGL_NO_CONTEXT) {
-            throw new IllegalStateException("eglCreateContext failed");
-        }
+        createContext(configs[0]);
         surface = EGL14.eglCreatePbufferSurface(display, configs[0],
                 new int[]{EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE}, 0);
         if (!EGL14.eglMakeCurrent(display, surface, surface, context)) {
             throw new IllegalStateException("eglMakeCurrent failed");
+        }
+    }
+
+    /** RGBA 10:10:10:2 window surface on the encoder input, in the BT.2020 PQ colour space if possible. */
+    private void setUpOutputSurface(Surface outputSurface) {
+        EGLConfig config = chooseRgb10Config(true);
+        final boolean recordable = config != null;
+        if (config == null) {
+            config = chooseRgb10Config(false);
+        }
+        if (config == null) {
+            throw new UnsupportedOperationException("No 10-bit (RGBA 1010102) EGL window configuration");
+        }
+        createContext(config);
+        final String extensions = EGL14.eglQueryString(display, EGL14.EGL_EXTENSIONS);
+        final boolean pqAvailable = extensions != null && extensions.contains("EGL_EXT_gl_colorspace_bt2020_pq");
+        boolean pq = false;
+        if (pqAvailable) {
+            surface = EGL14.eglCreateWindowSurface(display, config, outputSurface,
+                    new int[]{EGL_GL_COLORSPACE_KHR, EGL_GL_COLORSPACE_BT2020_PQ_EXT, EGL14.EGL_NONE}, 0);
+            pq = surface != null && surface != EGL14.EGL_NO_SURFACE;
+        }
+        if (!pq) {
+            surface = EGL14.eglCreateWindowSurface(display, config, outputSurface, new int[]{EGL14.EGL_NONE}, 0);
+            if (surface == null || surface == EGL14.EGL_NO_SURFACE) {
+                surface = EGL14.EGL_NO_SURFACE;
+                throw new IllegalStateException("eglCreateWindowSurface failed: EGL error 0x" + Integer.toHexString(EGL14.eglGetError()));
+            }
+        }
+        if (!EGL14.eglMakeCurrent(display, surface, surface, context)) {
+            throw new IllegalStateException("eglMakeCurrent failed: EGL error 0x" + Integer.toHexString(EGL14.eglGetError()));
+        }
+        outputDescription = "RGBA 10:10:10:2 window on the encoder surface"
+                + (recordable ? ", recordable" : ", not marked recordable")
+                + (pq ? ", BT.2020 PQ colour space"
+                : pqAvailable ? ", BT.2020 PQ colour space refused by the driver"
+                : ", no BT.2020 PQ colour space extension (the encoder may convert with other colours)");
+    }
+
+    @Nullable
+    private EGLConfig chooseRgb10Config(boolean recordable) {
+        final int[] attributes = {
+                EGL14.EGL_RED_SIZE, 10,
+                EGL14.EGL_GREEN_SIZE, 10,
+                EGL14.EGL_BLUE_SIZE, 10,
+                EGL14.EGL_ALPHA_SIZE, 2,
+                EGL14.EGL_RENDERABLE_TYPE, EGLExt.EGL_OPENGL_ES3_BIT_KHR,
+                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+                recordable ? EGL_RECORDABLE_ANDROID : EGL14.EGL_NONE, 1,
+                EGL14.EGL_NONE
+        };
+        final EGLConfig[] configs = new EGLConfig[16];
+        final int[] count = new int[1];
+        if (!EGL14.eglChooseConfig(display, attributes, 0, configs, 0, configs.length, count, 0)) {
+            return null;
+        }
+        final int[] value = new int[1];
+        for (int i = 0; i < count[0]; i++) {
+            boolean exact = true;
+            for (int attribute : new int[]{EGL14.EGL_RED_SIZE, EGL14.EGL_GREEN_SIZE, EGL14.EGL_BLUE_SIZE}) {
+                exact &= EGL14.eglGetConfigAttrib(display, configs[i], attribute, value, 0) && value[0] == 10;
+            }
+            if (exact) {
+                return configs[i];
+            }
+        }
+        return null;
+    }
+
+    private void createContext(EGLConfig config) {
+        context = EGL14.eglCreateContext(display, config, EGL14.EGL_NO_CONTEXT,
+                new int[]{EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE}, 0);
+        if (context == null || context == EGL14.EGL_NO_CONTEXT) {
+            context = EGL14.EGL_NO_CONTEXT;
+            throw new IllegalStateException("eglCreateContext failed");
         }
     }
 
@@ -768,6 +1044,12 @@ public final class FelGlComposer {
         }
         if (elSurfaceTexture != null) {
             elSurfaceTexture.release();
+        }
+        if (checkSurface != null) {
+            checkSurface.release();
+        }
+        if (checkSurfaceTexture != null) {
+            checkSurfaceTexture.release();
         }
         callbackThread.quitSafely();
         if (display != EGL14.EGL_NO_DISPLAY) {

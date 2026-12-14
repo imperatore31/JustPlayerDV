@@ -3,7 +3,10 @@ package com.brouken.player.dovi;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
+import android.graphics.ImageFormat;
+import android.hardware.DataSpace;
 import android.media.Image;
+import android.media.ImageWriter;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaCodecList;
@@ -11,6 +14,8 @@ import android.media.MediaFormat;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.ParcelFileDescriptor;
 import android.os.StatFs;
 import android.provider.MediaStore;
@@ -52,6 +57,8 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
 /**
@@ -66,7 +73,10 @@ import java.util.function.Supplier;
  *   <li>C (optional): like B but without the residual, to see what the re-encoding alone does.</li>
  * </ul>
  * It also measures how fast the device composes and encodes, to tell whether doing it while
- * playing would be possible. Everything runs on the calling thread.
+ * playing would be possible. Encoders differ in what input they take: P010 buffers, P010 images on
+ * an input surface, or 10-bit RGB drawn by the GPU on that surface are tried in turn, and the first
+ * encoded picture is decoded again and compared with the composed one. Everything runs on the
+ * calling thread, except the encoder output which is taken on its own thread.
  */
 @RequiresApi(29)
 public final class FelTestRunner {
@@ -757,60 +767,128 @@ public final class FelTestRunner {
     // ---------------------------------------------------------------------------------------------
     // Files B and C
 
+    /** How the composed pictures reach the encoder. */
+    enum InputPath {
+        BUFFER_P010("P010 buffers"),
+        IMAGE_WRITER_P010("P010 images on the encoder input surface"),
+        GL_RGB10("10-bit RGB drawn by the GPU on the encoder input surface (close, not bit-exact)");
+
+        final String description;
+
+        InputPath(String description) {
+            this.description = description;
+        }
+    }
+
+    private static final class Attempt {
+        final MediaCodecInfo encoder;
+        final InputPath path;
+        /** P010 among the input formats the encoder lists. */
+        final boolean listed;
+
+        Attempt(MediaCodecInfo encoder, InputPath path, boolean listed) {
+            this.encoder = encoder;
+            this.path = path;
+            this.listed = listed;
+        }
+
+        String describe() {
+            return encoder.getName() + ", " + path.description
+                    + (path == InputPath.BUFFER_P010 && !listed ? " (P010 not listed by the encoder, trying anyway)" : "");
+        }
+    }
+
+    /** A way of encoding that did not give a usable file: the next one is tried. */
+    private static final class AttemptFailed extends Exception {
+        AttemptFailed(String message, @Nullable Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    private static final int MAX_IMAGES = 3;
+    /** Encoded frames after which an error is a real error and not a way of encoding that does not work. */
+    private static final int MIN_FRAMES_FOR_WORKING = 10;
+    private static final long STUCK_NS = 30_000_000_000L;
+
+    @Nullable private Attempt workingAttempt;
+    private boolean gpuReported;
+    private boolean calibrationReported;
+    @Nullable private MediaCodecInfo lastDescribedEncoder;
+
     private Uri encodePass(boolean withResidual, String label) throws Exception {
+        final int width = videoFormat.width;
+        final int height = videoFormat.height;
+        final MediaCodecInfo blInfo = findDecoder(width, height);
+        final MediaCodecInfo elInfo = findDecoder(elSps[0], elSps[1]);
+        if (blInfo == null || elInfo == null) {
+            throw new IOException("No 10-bit HEVC decoder for " + width + "x" + height);
+        }
+        final List<Attempt> attempts = new ArrayList<>();
+        if (workingAttempt != null) {
+            attempts.add(workingAttempt);
+        } else {
+            line("Decoders: " + blInfo.getName() + " (base layer), " + elInfo.getName() + " (enhancement layer)");
+            for (MediaCodecInfo info : listEncoders(width, height)) {
+                final boolean listed = listsColorFormat(info, COLOR_FORMAT_P010);
+                if (listed) {
+                    attempts.add(new Attempt(info, InputPath.BUFFER_P010, true));
+                }
+                attempts.add(new Attempt(info, InputPath.IMAGE_WRITER_P010, listed));
+                if (!listed) {
+                    attempts.add(new Attempt(info, InputPath.BUFFER_P010, false));
+                }
+                attempts.add(new Attempt(info, InputPath.GL_RGB10, listed));
+            }
+            if (attempts.isEmpty()) {
+                throw new IOException("No HEVC encoder with a 10-bit profile (Main10) for " + width + "x" + height
+                        + " on this device: re-encoding is not possible");
+            }
+        }
+        final boolean announce = workingAttempt == null;
+        for (int i = 0; i < attempts.size(); i++) {
+            final Attempt attempt = attempts.get(i);
+            if (announce) {
+                line("-- Attempt " + (i + 1) + " of " + attempts.size() + ": " + attempt.describe());
+            }
+            try {
+                final Uri uri = encodeAttempt(withResidual, label, blInfo, attempt);
+                workingAttempt = attempt;
+                return uri;
+            } catch (AttemptFailed failed) {
+                line("   did not work: " + failed.getMessage());
+            }
+        }
+        throw new IOException(attempts.size() == 1 ? "The encoder did not work this time (see above)"
+                : "None of the " + attempts.size() + " ways of feeding a 10-bit HEVC encoder worked on this device (see above)");
+    }
+
+    private Uri encodeAttempt(boolean withResidual, String label, MediaCodecInfo blInfo, Attempt attempt) throws Exception {
         final int width = videoFormat.width;
         final int height = videoFormat.height;
         final double fps = 1e6 / frameDurationUs;
         final long passStarted = System.nanoTime();
         final int phase = withResidual ? PHASE_FILE_B : PHASE_FILE_C;
+        final InputPath path = attempt.path;
+        final boolean verbose = withResidual;
         progress(phase, 0, "");
-
-        final MediaCodecInfo blInfo = findCodec(false, width, height);
-        final MediaCodecInfo elInfo = findCodec(false, elSps[0], elSps[1]);
-        final MediaCodecInfo encoderInfo = findCodec(true, width, height);
-        if (blInfo == null || elInfo == null) {
-            throw new IOException("No 10-bit HEVC decoder for " + width + "x" + height);
-        }
-        if (encoderInfo == null) {
-            throw new IOException("No 10-bit HEVC encoder with P010 input for " + width + "x" + height
-                    + " on this device: re-encoding is not possible");
-        }
-        if (withResidual) {
-            line("Decoders: " + blInfo.getName() + " (base layer), " + elInfo.getName() + " (enhancement layer)");
-            describeEncoder(encoderInfo, width, height);
-        }
 
         FelGlComposer composer = null;
         MediaCodec blDecoder = null;
         MediaCodec elDecoder = null;
-        MediaCodec encoder = null;
+        EncoderSetup encoder = null;
+        ImageWriter imageWriter = null;
+        HandlerThread writerThread = null;
+        EncoderOutput encoderOutput = null;
+        Watchdog watchdog = null;
         final Output output = new Output(label);
         boolean published = false;
+        String stage = "encoder setup";
         try {
-            composer = new FelGlComposer(width, height, elSps[0], elSps[1]);
-            if (withResidual) {
-                line("GPU: " + composer.getRenderer());
-            }
-
-            final List<byte[]> blCsd = DoviSampleConverter.filterInitializationData(videoFormat.initializationData);
-            final MediaFormat blFormat = MediaFormat.createVideoFormat(MIME_HEVC, width, height);
-            if (!blCsd.isEmpty()) {
-                blFormat.setByteBuffer("csd-0", ByteBuffer.wrap(concat(blCsd)));
-            }
-            blFormat.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxBlSize + 1024);
-            final MediaFormat elFormat = MediaFormat.createVideoFormat(MIME_HEVC, elSps[0], elSps[1]);
-            if (elParameterSets != null) {
-                elFormat.setByteBuffer("csd-0", ByteBuffer.wrap(elParameterSets));
-            }
-            elFormat.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxElSize + 1024);
-            final StringBuilder notes = new StringBuilder();
-            blDecoder = configure(blInfo.getName(), blFormat, composer.getBaseLayerSurface(), false, notes);
-            elDecoder = configure(elInfo.getName(), elFormat, composer.getEnhancementLayerSurface(), false, notes);
-
-            final MediaFormat encoderFormat = MediaFormat.createVideoFormat(MIME_HEVC, width, height);
-            final MediaCodecInfo.CodecCapabilities caps = encoderInfo.getCapabilitiesForType(MIME_HEVC);
+            final MediaCodecInfo.CodecCapabilities caps = attempt.encoder.getCapabilitiesForType(MIME_HEVC);
             final int bitrate = Math.min(TARGET_BITRATE, caps.getVideoCapabilities().getBitrateRange().getUpper());
-            encoderFormat.setInteger(MediaFormat.KEY_COLOR_FORMAT, COLOR_FORMAT_P010);
+            final MediaFormat encoderFormat = MediaFormat.createVideoFormat(MIME_HEVC, width, height);
+            encoderFormat.setInteger(MediaFormat.KEY_COLOR_FORMAT, path == InputPath.BUFFER_P010
+                    ? COLOR_FORMAT_P010 : MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
             encoderFormat.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
             if (caps.getEncoderCapabilities().isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)) {
                 encoderFormat.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
@@ -828,21 +906,77 @@ public final class FelTestRunner {
             encoderFormat.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020);
             encoderFormat.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084);
             encoderFormat.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);
-            encoder = configure(encoderInfo.getName(), encoderFormat, null, true, notes);
-            if (withResidual) {
+            final StringBuilder notes = new StringBuilder();
+            encoder = configureEncoder(attempt.encoder.getName(), encoderFormat, path != InputPath.BUFFER_P010, notes);
+            final MediaCodec codec = encoder.codec;
+            if (verbose) {
+                if (attempt.encoder != lastDescribedEncoder) {
+                    lastDescribedEncoder = attempt.encoder;
+                    describeEncoder(attempt.encoder, width, height);
+                }
                 line(String.format(Locale.ROOT, "Encoder settings: %.0f Mbit/s VBR, %s, keyframe every second%s",
                         bitrate / 1e6, hdr10Profile ? "Main10 HDR10" : "Main10", notes));
             }
+            if (path == InputPath.BUFFER_P010) {
+                final int inputColor = codec.getInputFormat().getInteger(MediaFormat.KEY_COLOR_FORMAT, -1);
+                if (inputColor != COLOR_FORMAT_P010) {
+                    throw new AttemptFailed("the encoder input format is " + describeColorFormat(inputColor) + ", not P010", null);
+                }
+            }
+
+            stage = "GPU setup";
+            composer = new FelGlComposer(width, height, elSps[0], elSps[1], path == InputPath.GL_RGB10 ? encoder.inputSurface : null);
+            if (verbose && !gpuReported) {
+                gpuReported = true;
+                line("GPU: " + composer.getRenderer());
+            }
+            if (verbose && path == InputPath.GL_RGB10) {
+                line("GPU output: " + composer.getOutputDescription());
+            }
+            final AtomicInteger releasedImages = new AtomicInteger();
+            if (path == InputPath.IMAGE_WRITER_P010) {
+                stage = "image writer setup";
+                writerThread = new HandlerThread("FelImageWriter");
+                writerThread.start();
+                imageWriter = ImageWriter.newInstance(encoder.inputSurface, MAX_IMAGES, ImageFormat.YCBCR_P010);
+                imageWriter.setOnImageReleasedListener(writer -> releasedImages.incrementAndGet(),
+                        new Handler(writerThread.getLooper()));
+            }
+
+            stage = "decoder setup";
+            final List<byte[]> blCsd = DoviSampleConverter.filterInitializationData(videoFormat.initializationData);
+            final MediaFormat blFormat = MediaFormat.createVideoFormat(MIME_HEVC, width, height);
+            if (!blCsd.isEmpty()) {
+                blFormat.setByteBuffer("csd-0", ByteBuffer.wrap(concat(blCsd)));
+            }
+            blFormat.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxBlSize + 1024);
+            final MediaFormat elFormat = MediaFormat.createVideoFormat(MIME_HEVC, elSps[0], elSps[1]);
+            if (elParameterSets != null) {
+                elFormat.setByteBuffer("csd-0", ByteBuffer.wrap(elParameterSets));
+            }
+            elFormat.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxElSize + 1024);
+            final MediaCodecInfo elInfo = findDecoder(elSps[0], elSps[1]);
+            final StringBuilder decoderNotes = new StringBuilder();
+            blDecoder = configure(blInfo.getName(), blFormat, composer.getBaseLayerSurface(), false, decoderNotes);
+            elDecoder = configure(elInfo.getName(), elFormat, composer.getEnhancementLayerSurface(), false, decoderNotes);
 
             final Map<Long, Frame> byTime = new HashMap<>();
             for (Frame frame : frames) {
                 byTime.put(frame.timeUs, frame);
             }
             final IdentityHashMap<FelComposerParams, FelComposerParams> withoutResidual = new IdentityHashMap<>();
-            final EncoderOutput encoderOutput = new EncoderOutput(output, byTime);
             final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             final long[] composeTimes = new long[3];
+            final AtomicLong activity = new AtomicLong(System.nanoTime());
+            encoderOutput = new EncoderOutput(output, byTime, codec);
+            encoderOutput.start();
+            if (path != InputPath.BUFFER_P010) {
+                // ImageWriter and eglSwapBuffers can block for ever if the encoder stops taking pictures
+                watchdog = new Watchdog(codec, activity, encoderOutput);
+                watchdog.start();
+            }
 
+            stage = "encoding";
             int blNext = 0;
             int elNext = 0;
             boolean blInputDone = false;
@@ -856,24 +990,59 @@ public final class FelTestRunner {
             long elTime = 0;
             int composed = 0;
             int mismatches = 0;
+            long queuedImages = 0;
             long waitEncoderNs = 0;
             long latchNs = 0;
             String blOutputFormat = null;
             String elOutputFormat = null;
-            String inputPath = null;
-            long lastActivity = System.nanoTime();
-            long lastOutputs = 0;
+            String inputPath = path == InputPath.GL_RGB10 ? "GPU 10-bit RGB (" + composer.getOutputDescription() + ")" : null;
+            int[] composedCodes = null;
+            long composedCodesTimeUs = 0;
+            // 0: to do, 1: done, 2: to do after the decoders are released
+            int checkState = 0;
+            String checkResult = null;
+            boolean bitDepthChecked = false;
 
             while (!encoderOutput.done) {
                 checkCancelled();
-                if (encoderOutput.outputs != lastOutputs) {
-                    lastOutputs = encoderOutput.outputs;
-                    lastActivity = System.nanoTime();
-                } else if (System.nanoTime() - lastActivity > 30_000_000_000L) {
+                if (encoderOutput.error != null) {
+                    throw new IOException("Encoder output: " + describe(encoderOutput.error), encoderOutput.error);
+                }
+                if (System.nanoTime() - Math.max(activity.get(), encoderOutput.lastOutputNs) > STUCK_NS) {
                     throw new IOException("Stuck: no progress for 30 s (BL input " + blNext + ", EL input " + elNext
-                            + ", composed " + composed + ", encoded " + encoderOutput.outputs
+                            + ", composed " + composed + ", encoded " + encoderOutput.frames
                             + ", BL done " + blOutputDone + ", EL done " + elOutputDone + ")");
                 }
+                if (!bitDepthChecked && encoderOutput.bitDepth > 0) {
+                    bitDepthChecked = true;
+                    if (encoderOutput.bitDepth != 10) {
+                        throw new AttemptFailed("the encoder made " + encoderOutput.bitDepth + "-bit video, not 10-bit", null);
+                    }
+                }
+                if (checkState == 0 && composedCodes != null && encoderOutput.firstFrame != null) {
+                    if (encoderOutput.firstFrameTimeUs != composedCodesTimeUs) {
+                        checkState = 1;
+                        checkResult = "not done (the first encoded frame is not the first composed one)";
+                    } else {
+                        try {
+                            checkResult = checkEncodedPicture(composer, blInfo, encoderOutput, composedCodes);
+                            checkState = 1;
+                        } catch (AttemptFailed failed) {
+                            throw failed;
+                        } catch (Exception e) {
+                            if (cancelled) {
+                                throw e;
+                            }
+                            checkState = 2;
+                            checkResult = "postponed (" + describe(e) + ")";
+                        }
+                    }
+                    if (verbose) {
+                        line("Check of the encoded picture (frame 0 decoded again): " + checkResult);
+                    }
+                    activity.set(System.nanoTime());
+                }
+
                 // Feed the decoders
                 if (!blInputDone) {
                     final int index = blDecoder.dequeueInputBuffer(blIndex >= 0 ? 0 : TIMEOUT_US / 5);
@@ -911,8 +1080,6 @@ public final class FelTestRunner {
                     }
                 }
 
-                encoderOutput.drain(encoder, info, 0);
-
                 // Decoder outputs
                 if (blIndex < 0 && !blOutputDone) {
                     final int index = blDecoder.dequeueOutputBuffer(info, TIMEOUT_US / 5);
@@ -924,7 +1091,7 @@ public final class FelTestRunner {
                             blIndex = index;
                             blTime = info.presentationTimeUs;
                         }
-                        lastActivity = System.nanoTime();
+                        activity.set(System.nanoTime());
                     } else if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         blOutputFormat = describeOutputFormat(blDecoder.getOutputFormat());
                     }
@@ -939,7 +1106,7 @@ public final class FelTestRunner {
                             elIndex = index;
                             elTime = info.presentationTimeUs;
                         }
-                        lastActivity = System.nanoTime();
+                        activity.set(System.nanoTime());
                     } else if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         elOutputFormat = describeOutputFormat(elDecoder.getOutputFormat());
                     }
@@ -958,47 +1125,99 @@ public final class FelTestRunner {
                         }
                         continue;
                     }
+                    // A place in the encoder for the picture
                     final long waitStart = System.nanoTime();
-                    final int encoderIndex = encoder.dequeueInputBuffer(TIMEOUT_US);
-                    waitEncoderNs += System.nanoTime() - waitStart;
-                    if (encoderIndex < 0) {
-                        continue;
-                    }
-                    final long latchStart = System.nanoTime();
-                    blDecoder.releaseOutputBuffer(blIndex, true);
-                    elDecoder.releaseOutputBuffer(elIndex, true);
-                    blIndex = -1;
-                    elIndex = -1;
-                    if (!composer.awaitFrames(5000)) {
-                        throw new IOException("The decoded frames did not reach the GPU");
-                    }
-                    latchNs += System.nanoTime() - latchStart;
-                    final Frame frame = byTime.get(blTime);
-                    FelComposerParams params = frame != null && frame.params != null ? frame.params : frames.get(0).params;
-                    if (!withResidual) {
-                        FelComposerParams copy = withoutResidual.get(params);
-                        if (copy == null) {
-                            copy = params.withoutResidual();
-                            withoutResidual.put(params, copy);
+                    int encoderIndex = -1;
+                    Image image = null;
+                    if (path == InputPath.BUFFER_P010) {
+                        encoderIndex = codec.dequeueInputBuffer(TIMEOUT_US);
+                        if (encoderIndex < 0) {
+                            waitEncoderNs += System.nanoTime() - waitStart;
+                            continue;
                         }
-                        params = copy;
+                    } else if (path == InputPath.IMAGE_WRITER_P010) {
+                        if (queuedImages - releasedImages.get() >= MAX_IMAGES && queuedImages - encoderOutput.frames > 1) {
+                            Thread.sleep(1);
+                            waitEncoderNs += System.nanoTime() - waitStart;
+                            continue;
+                        }
+                        image = imageWriter.dequeueInputImage();
                     }
-                    if (Arrays.binarySearch(PROBE_FRAMES, composed) >= 0 && withResidual) {
-                        if (composed == 0 || composed == PROBE_FRAMES[PROBE_FRAMES.length - 1]) {
-                            line("YUV calibration (frame " + composed + "): " + composer.calibrate());
+                    waitEncoderNs += System.nanoTime() - waitStart;
+                    try {
+                        final long latchStart = System.nanoTime();
+                        blDecoder.releaseOutputBuffer(blIndex, true);
+                        elDecoder.releaseOutputBuffer(elIndex, true);
+                        blIndex = -1;
+                        elIndex = -1;
+                        if (!composer.awaitFrames(5000)) {
+                            throw new IOException("The decoded frames did not reach the GPU");
+                        }
+                        latchNs += System.nanoTime() - latchStart;
+                        final Frame frame = byTime.get(blTime);
+                        FelComposerParams params = frame != null && frame.params != null ? frame.params : frames.get(0).params;
+                        if (!withResidual) {
+                            FelComposerParams copy = withoutResidual.get(params);
+                            if (copy == null) {
+                                copy = params.withoutResidual();
+                                withoutResidual.put(params, copy);
+                            }
+                            params = copy;
                         }
                         if (composed == 0) {
-                            line("Geometry: " + composer.describeGeometry());
+                            final String calibration = composer.calibrate();
+                            if (verbose && !calibrationReported) {
+                                line("YUV calibration (frame 0): " + calibration);
+                                line("Geometry: " + composer.describeGeometry());
+                            }
                         }
-                        line("Check (frame " + composed + "): " + composer.probe(params));
-                    } else if (composed == 0) {
-                        composer.calibrate();
+                        if (verbose && !calibrationReported && Arrays.binarySearch(PROBE_FRAMES, composed) >= 0) {
+                            if (composed == PROBE_FRAMES[PROBE_FRAMES.length - 1]) {
+                                line("YUV calibration (frame " + composed + "): " + composer.calibrate());
+                            }
+                            line("Check (frame " + composed + "): " + composer.probe(params));
+                        }
+
+                        if (path == InputPath.BUFFER_P010) {
+                            final EncoderInput sink = new EncoderInput(codec, encoderIndex, width, height);
+                            composer.compose(params, sink, composeTimes);
+                            inputPath = sink.path;
+                            codec.queueInputBuffer(encoderIndex, 0, sink.size, blTime, 0);
+                        } else if (path == InputPath.IMAGE_WRITER_P010) {
+                            final ImageInput sink = new ImageInput(image, width, height);
+                            composer.compose(params, sink, composeTimes);
+                            inputPath = sink.path;
+                            image.setTimestamp(blTime * 1000);
+                            if (Build.VERSION.SDK_INT >= 33) {
+                                try {
+                                    image.setDataSpace(DataSpace.pack(DataSpace.STANDARD_BT2020, DataSpace.TRANSFER_ST2084,
+                                            DataSpace.RANGE_LIMITED));
+                                } catch (RuntimeException e) {
+                                    // Keep the writer's colour space
+                                }
+                            }
+                            imageWriter.queueInputImage(image);
+                            image = null;
+                            queuedImages++;
+                        } else {
+                            composer.compose(params, null, composeTimes);
+                        }
+                        if (composed == 0) {
+                            composedCodes = composer.readComposedCodes();
+                            composedCodesTimeUs = blTime;
+                        }
+                        if (path == InputPath.GL_RGB10) {
+                            final long outputStart = System.nanoTime();
+                            composer.renderToOutput(blTime * 1000);
+                            composeTimes[2] += System.nanoTime() - outputStart;
+                        }
+                    } finally {
+                        if (image != null) {
+                            image.close();
+                        }
                     }
-                    final EncoderInput sink = new EncoderInput(encoder, encoderIndex, width, height);
-                    composer.compose(params, sink, composeTimes);
-                    inputPath = sink.path;
-                    encoder.queueInputBuffer(encoderIndex, 0, sink.size, blTime, 0);
                     composed++;
+                    activity.set(System.nanoTime());
                     if (composed % 12 == 0) {
                         progress(phase, 100 * composed / frames.size(), String.format(Locale.ROOT, "%d / %d, %.1f fps",
                                 composed, frames.size(), composed / ((System.nanoTime() - passStarted) / 1e9)));
@@ -1014,21 +1233,59 @@ public final class FelTestRunner {
                 }
 
                 if (blOutputDone && elOutputDone && blIndex < 0 && elIndex < 0 && !encoderInputDone) {
-                    final int index = encoder.dequeueInputBuffer(TIMEOUT_US);
-                    if (index >= 0) {
-                        encoder.queueInputBuffer(index, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                    if (path == InputPath.BUFFER_P010) {
+                        final int index = codec.dequeueInputBuffer(TIMEOUT_US);
+                        if (index >= 0) {
+                            codec.queueInputBuffer(index, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                            encoderInputDone = true;
+                        }
+                    } else {
+                        codec.signalEndOfInputStream();
                         encoderInputDone = true;
                     }
                 }
                 if (encoderInputDone) {
-                    encoderOutput.drain(encoder, info, TIMEOUT_US);
+                    encoderOutput.join(10);
+                }
+            }
+            if (encoderOutput.error != null) {
+                throw new IOException("Encoder output: " + describe(encoderOutput.error), encoderOutput.error);
+            }
+            if (encoderOutput.bitDepth > 0 && encoderOutput.bitDepth != 10) {
+                throw new AttemptFailed("the encoder made " + encoderOutput.bitDepth + "-bit video, not 10-bit", null);
+            }
+            final MkvWriter writer = encoderOutput.writer;
+            if (writer == null) {
+                throw new AttemptFailed("the encoder produced no frames", null);
+            }
+
+            if (checkState != 1) {
+                // Check postponed (or not done because no frame came in time): the decoders are free now
+                releaseCodec(blDecoder);
+                blDecoder = null;
+                releaseCodec(elDecoder);
+                elDecoder = null;
+                stage = "check";
+                if (composedCodes != null && encoderOutput.firstFrame != null
+                        && encoderOutput.firstFrameTimeUs == composedCodesTimeUs) {
+                    try {
+                        checkResult = checkEncodedPicture(composer, blInfo, encoderOutput, composedCodes);
+                    } catch (AttemptFailed failed) {
+                        throw failed;
+                    } catch (Exception e) {
+                        if (cancelled) {
+                            throw e;
+                        }
+                        checkResult = "not possible (" + describe(e) + ")";
+                    }
+                } else {
+                    checkResult = "not possible (first encoded frame missing)";
+                }
+                if (verbose) {
+                    line("Check of the encoded picture (frame 0 decoded again): " + checkResult);
                 }
             }
 
-            final MkvWriter writer = encoderOutput.writer;
-            if (writer == null) {
-                throw new IOException("The encoder produced no frames");
-            }
             writer.finish();
             output.publish();
             published = true;
@@ -1041,84 +1298,298 @@ public final class FelTestRunner {
                     composed, seconds, speed, speed / fps, fps,
                     speed >= fps ? " -> fast enough for playback" : " -> too slow for playback"));
             if (composed > 0) {
-                line(String.format(Locale.ROOT, "Per frame: GPU composition %.1f ms, read back %.1f ms, copy to the encoder %.1f ms,"
+                line(String.format(Locale.ROOT, "Per frame: GPU composition %.1f ms, read back %.1f ms, %s %.1f ms,"
                                 + " waiting for decoded frames %.1f ms, waiting for the encoder %.1f ms",
-                        composeTimes[0] / 1e6 / composed, composeTimes[1] / 1e6 / composed, composeTimes[2] / 1e6 / composed,
-                        latchNs / 1e6 / composed, waitEncoderNs / 1e6 / composed));
+                        composeTimes[0] / 1e6 / composed, composeTimes[1] / 1e6 / composed,
+                        path == InputPath.GL_RGB10 ? "drawing for the encoder" : "copy to the encoder",
+                        composeTimes[2] / 1e6 / composed, latchNs / 1e6 / composed, waitEncoderNs / 1e6 / composed));
             }
-            if (withResidual) {
+            if (verbose) {
+                calibrationReported = true;
                 line("Encoder input: " + inputPath + "; frames dropped (BL/EL mismatch): " + mismatches
                         + "; frames without RPU: " + encoderOutput.withoutRpu);
+                line("Encoder output: " + (encoderOutput.outputFormat != null ? encoderOutput.outputFormat : "format not reported")
+                        + (encoderOutput.bitDepth > 0 ? ", " + encoderOutput.bitDepth + "-bit" : ""));
                 if (blOutputFormat != null) {
                     line("BL decoder output: " + blOutputFormat);
                 }
                 if (elOutputFormat != null) {
                     line("EL decoder output: " + elOutputFormat);
                 }
+                if (decoderNotes.length() > 0) {
+                    line("Decoders: " + decoderNotes.substring(2));
+                }
             } else if (mismatches > 0) {
                 line("Frames dropped (BL/EL mismatch): " + mismatches);
             }
             return output.uri;
+        } catch (AttemptFailed failed) {
+            throw failed;
+        } catch (Exception e) {
+            if (cancelled) {
+                throw e;
+            }
+            final long encoded = encoderOutput != null ? encoderOutput.frames : 0;
+            if (encoded < MIN_FRAMES_FOR_WORKING) {
+                final boolean stuck = watchdog != null && watchdog.fired;
+                throw new AttemptFailed((stuck ? "the encoder stopped taking pictures (stopped after 40 s; "
+                        + describe(e) + ")" : describe(e)) + " [" + stage + ", " + encoded + " frames encoded]", e);
+            }
+            throw e;
         } finally {
+            if (watchdog != null) {
+                watchdog.interrupt();
+                watchdog.join(5000);
+            }
+            if (encoderOutput != null) {
+                encoderOutput.finish();
+            }
             if (!published) {
                 output.discard();
             }
             releaseCodec(blDecoder);
             releaseCodec(elDecoder);
-            releaseCodec(encoder);
+            if (imageWriter != null) {
+                imageWriter.close();
+            }
             if (composer != null) {
                 composer.release();
+            }
+            if (encoder != null) {
+                releaseCodec(encoder.codec);
+                if (encoder.inputSurface != null) {
+                    encoder.inputSurface.release();
+                }
+            }
+            if (writerThread != null) {
+                writerThread.quitSafely();
             }
         }
     }
 
-    /** Writes the encoder output, with the profile 8.1 RPU of each frame, into the MKV file. */
-    private final class EncoderOutput {
-        final Output output;
-        final Map<Long, Frame> byTime;
-        MkvWriter writer;
-        byte[] config;
-        boolean done;
-        long withoutRpu;
-        long outputs;
+    /**
+     * Decodes the first encoded frame onto the composer's check surface and compares it with the
+     * composed picture at the probe points.
+     *
+     * @throws AttemptFailed if the encoded picture is clearly not the composed one
+     * @throws Exception if the check could not be done
+     */
+    private String checkEncodedPicture(FelGlComposer composer, MediaCodecInfo decoderInfo, EncoderOutput out,
+                                       int[] expected) throws Exception {
+        final byte[] frame = out.firstFrame;
+        final byte[] config = out.config;
+        final MediaFormat format = MediaFormat.createVideoFormat(MIME_HEVC, videoFormat.width, videoFormat.height);
+        if (config != null) {
+            format.setByteBuffer("csd-0", ByteBuffer.wrap(config));
+        }
+        format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, frame.length + 1024);
+        final MediaCodec decoder = configure(decoderInfo.getName(), format, composer.getCheckSurface(), false, new StringBuilder());
+        try {
+            final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            final long deadline = System.nanoTime() + 5_000_000_000L;
+            boolean queued = false;
+            boolean endQueued = false;
+            while (true) {
+                checkCancelled();
+                if (System.nanoTime() > deadline) {
+                    throw new IOException("no decoded picture after 5 s");
+                }
+                if (!endQueued) {
+                    final int index = decoder.dequeueInputBuffer(TIMEOUT_US);
+                    if (index >= 0) {
+                        if (!queued) {
+                            final ByteBuffer buffer = decoder.getInputBuffer(index);
+                            buffer.clear();
+                            buffer.put(frame);
+                            decoder.queueInputBuffer(index, 0, frame.length, out.firstFrameTimeUs, MediaCodec.BUFFER_FLAG_KEY_FRAME);
+                            queued = true;
+                        } else {
+                            decoder.queueInputBuffer(index, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                            endQueued = true;
+                        }
+                    }
+                }
+                final int index = decoder.dequeueOutputBuffer(info, TIMEOUT_US);
+                if (index >= 0) {
+                    decoder.releaseOutputBuffer(index, true);
+                    break;
+                }
+            }
+            if (!composer.awaitCheckFrame(3000)) {
+                throw new IOException("the decoded picture did not reach the GPU");
+            }
+        } finally {
+            releaseCodec(decoder);
+        }
+        final int[] actual = composer.readCheckCodes();
+        long sumLuma = 0;
+        long sumChroma = 0;
+        int maxLuma = 0;
+        int maxChroma = 0;
+        final int n = FelGlComposer.PROBES;
+        for (int i = 0; i < n; i++) {
+            final int luma = Math.abs(actual[i * 3] - expected[i * 3]);
+            final int cb = Math.abs(actual[i * 3 + 1] - expected[i * 3 + 1]);
+            final int cr = Math.abs(actual[i * 3 + 2] - expected[i * 3 + 2]);
+            sumLuma += luma;
+            sumChroma += cb + cr;
+            maxLuma = Math.max(maxLuma, luma);
+            maxChroma = Math.max(maxChroma, Math.max(cb, cr));
+        }
+        final double meanLuma = (double) sumLuma / n;
+        final double meanChroma = (double) sumChroma / (2 * n);
+        final String verdict = meanLuma <= 6 && meanChroma <= 6 ? "OK"
+                : meanLuma <= 20 && meanChroma <= 20 ? "worse than expected, compare by eye" : "WRONG";
+        final int[] p = FelGlComposer.probePoint(1, videoFormat.width, videoFormat.height);
+        final String text = String.format(Locale.ROOT, "average difference luma %.1f (max %d), chroma %.1f (max %d) 10-bit codes"
+                        + " on %d points -> %s; e.g. (%d,%d) composed Y/Cb/Cr %d/%d/%d, encoded %d/%d/%d",
+                meanLuma, maxLuma, meanChroma, maxChroma, n, verdict, p[0], p[1],
+                expected[3], expected[4], expected[5], actual[3], actual[4], actual[5]);
+        if (verdict.equals("WRONG")) {
+            throw new AttemptFailed("the encoded picture is not the composed one: " + text, null);
+        }
+        return text;
+    }
 
-        EncoderOutput(Output output, Map<Long, Frame> byTime) {
+    /** Takes the encoder output, with the profile 8.1 RPU of each frame, into the MKV file (own thread). */
+    private final class EncoderOutput extends Thread {
+        private final Output output;
+        private final Map<Long, Frame> byTime;
+        private final MediaCodec encoder;
+        private volatile boolean stopRequested;
+        volatile MkvWriter writer;
+        volatile byte[] config;
+        volatile boolean done;
+        volatile Throwable error;
+        volatile long frames;
+        volatile long withoutRpu;
+        volatile long lastOutputNs = System.nanoTime();
+        volatile long firstFrameTimeUs;
+        volatile byte[] firstFrame;
+        volatile int bitDepth = -1;
+        volatile String outputFormat;
+
+        EncoderOutput(Output output, Map<Long, Frame> byTime, MediaCodec encoder) {
+            super("FelEncoderOutput");
             this.output = output;
             this.byTime = byTime;
+            this.encoder = encoder;
         }
 
-        void drain(MediaCodec encoder, MediaCodec.BufferInfo info, long timeoutUs) throws IOException {
-            while (!done) {
-                final int index = encoder.dequeueOutputBuffer(info, timeoutUs);
-                if (index < 0) {
+        @Override
+        public void run() {
+            final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            try {
+                while (!done && !stopRequested) {
+                    final int index = encoder.dequeueOutputBuffer(info, 10_000);
+                    if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        outputFormat = describeEncoderOutputFormat(encoder.getOutputFormat());
+                        continue;
+                    }
+                    if (index < 0) {
+                        continue;
+                    }
+                    final ByteBuffer buffer = encoder.getOutputBuffer(index);
+                    final byte[] data = new byte[info.size];
+                    if (buffer != null && info.size > 0) {
+                        buffer.position(info.offset);
+                        buffer.get(data, 0, info.size);
+                    }
+                    if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                        config = data;
+                        noteBitDepth(data);
+                    } else if (info.size > 0) {
+                        if (writer == null) {
+                            if (config == null) {
+                                noteBitDepth(data);
+                            }
+                            writer = new MkvWriter(output.channel, track(MkvWriter.buildHvcC(config != null ? config : data)));
+                        }
+                        if (firstFrame == null) {
+                            firstFrameTimeUs = info.presentationTimeUs;
+                            firstFrame = data;
+                        }
+                        final Frame frame = byTime.get(info.presentationTimeUs);
+                        final byte[] rpu = frame != null ? frame.rpu81 : null;
+                        if (rpu == null) {
+                            withoutRpu++;
+                        }
+                        final byte[] sample = MkvWriter.toLengthPrefixed(data, 0, data.length, rpu);
+                        writer.writeFrame(info.presentationTimeUs, (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0,
+                                sample, 0, sample.length);
+                        frames++;
+                    }
+                    encoder.releaseOutputBuffer(index, false);
+                    lastOutputNs = System.nanoTime();
+                    if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                        done = true;
+                    }
+                }
+            } catch (Throwable t) {
+                if (!stopRequested) {
+                    error = t;
+                }
+            }
+        }
+
+        private void noteBitDepth(byte[] annexB) {
+            for (byte[] nal : FelAccessUnit.nalUnits(annexB, 0, annexB.length)) {
+                if (FelAccessUnit.nalType(nal) == FelAccessUnit.NAL_SPS) {
+                    final int[] sps = FelAccessUnit.parseSps(nal);
+                    if (sps != null) {
+                        bitDepth = sps[3];
+                    }
                     return;
                 }
-                final ByteBuffer buffer = encoder.getOutputBuffer(index);
-                final byte[] data = new byte[info.size];
-                if (buffer != null && info.size > 0) {
-                    buffer.position(info.offset);
-                    buffer.get(data, 0, info.size);
-                }
-                if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
-                    config = data;
-                } else if (info.size > 0) {
-                    if (writer == null) {
-                        writer = new MkvWriter(output.channel, track(MkvWriter.buildHvcC(config != null ? config : data)));
+            }
+        }
+
+        void finish() throws InterruptedException {
+            stopRequested = true;
+            join(2000);
+        }
+    }
+
+    /**
+     * Stops the encoder when nothing moves for 40 s (or 5 s after a cancel): a blocked
+     * ImageWriter or eglSwapBuffers call then returns with an error instead of waiting for ever.
+     */
+    private final class Watchdog extends Thread {
+        private final MediaCodec encoder;
+        private final AtomicLong activity;
+        private final EncoderOutput encoderOutput;
+        volatile boolean fired;
+
+        Watchdog(MediaCodec encoder, AtomicLong activity, EncoderOutput encoderOutput) {
+            super("FelWatchdog");
+            this.encoder = encoder;
+            this.activity = activity;
+            this.encoderOutput = encoderOutput;
+        }
+
+        @Override
+        public void run() {
+            long cancelledAt = 0;
+            try {
+                while (!isInterrupted()) {
+                    Thread.sleep(1000);
+                    final long now = System.nanoTime();
+                    if (cancelled && cancelledAt == 0) {
+                        cancelledAt = now;
                     }
-                    final Frame frame = byTime.get(info.presentationTimeUs);
-                    final byte[] rpu = frame != null ? frame.rpu81 : null;
-                    if (rpu == null) {
-                        withoutRpu++;
+                    final long last = Math.max(activity.get(), encoderOutput.lastOutputNs);
+                    if (now - last > STUCK_NS + 10_000_000_000L || (cancelledAt != 0 && now - cancelledAt > 5_000_000_000L)) {
+                        fired = true;
+                        try {
+                            encoder.stop();
+                        } catch (RuntimeException e) {
+                            // The main thread gets the error
+                        }
+                        return;
                     }
-                    final byte[] sample = MkvWriter.toLengthPrefixed(data, 0, data.length, rpu);
-                    writer.writeFrame(info.presentationTimeUs, (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0,
-                            sample, 0, sample.length);
                 }
-                encoder.releaseOutputBuffer(index, false);
-                outputs++;
-                if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                    done = true;
-                }
+            } catch (InterruptedException e) {
+                // Attempt finished
             }
         }
     }
@@ -1149,41 +1620,9 @@ public final class FelTestRunner {
             } catch (RuntimeException e) {
                 image = null;
             }
-            if (image != null && image.getPlanes().length == 3 && image.getPlanes()[0].getPixelStride() == 2
-                    && image.getPlanes()[1].getPixelStride() == 4 && image.getPlanes()[2].getPixelStride() == 4) {
-                final Image.Plane[] planes = image.getPlanes();
-                copyRows(y, yRowBytes, planes[0].getBuffer(), planes[0].getRowStride(), height, width * 2);
-                final ByteBuffer u = planes[1].getBuffer();
-                final ByteBuffer v = planes[2].getBuffer();
-                final int uStride = planes[1].getRowStride();
-                final int vStride = planes[2].getRowStride();
-                final int rowBytes = width * 2;
-                for (int row = 0; row < height / 2; row++) {
-                    final int dst = row * uStride;
-                    final int count = Math.min(rowBytes, u.capacity() - dst);
-                    if (count != rowBytes && count != rowBytes - 2) {
-                        throw new IOException("Unexpected chroma plane size " + u.capacity() + " (row " + row + ")");
-                    }
-                    final ByteBuffer src = uv.duplicate();
-                    src.position(row * uvRowBytes);
-                    src.limit(row * uvRowBytes + count);
-                    final ByteBuffer target = u.duplicate();
-                    target.limit(target.capacity());
-                    target.position(dst);
-                    target.put(src);
-                    if (count < rowBytes) {
-                        // The U buffer ends at the last Cb sample: the last Cr sample goes through V.
-                        final ByteBuffer last = uv.duplicate();
-                        last.position(row * uvRowBytes + count);
-                        last.limit(row * uvRowBytes + rowBytes);
-                        final ByteBuffer vTarget = v.duplicate();
-                        vTarget.limit(vTarget.capacity());
-                        vTarget.position(row * vStride + (width / 2 - 1) * 4);
-                        vTarget.put(last);
-                    }
-                }
+            if (image != null && copyToP010Image(image, y, yRowBytes, uv, uvRowBytes, width, height)) {
                 size = capacity;
-                path = "Image P010 (row stride " + planes[0].getRowStride() + ")";
+                path = "Image P010 (row stride " + image.getPlanes()[0].getRowStride() + ")";
                 return;
             }
             // ByteBuffer with the layout of the input format
@@ -1210,24 +1649,109 @@ public final class FelTestRunner {
             size = total;
             path = "ByteBuffer P010 (stride " + stride + ", slice height " + sliceHeight + ")";
         }
+    }
 
-        private static void copyRows(ByteBuffer src, int srcStride, ByteBuffer dst, int dstStride, int rows, int rowBytes) {
-            final ByteBuffer s = src.duplicate();
-            final ByteBuffer d = dst.duplicate();
-            d.limit(d.capacity());
-            if (srcStride == dstStride && (long) dstStride * rows <= d.capacity()) {
-                s.position(0);
-                s.limit(srcStride * rows);
-                d.position(0);
-                d.put(s);
-                return;
+    /** Copies the composed P010 planes into an image of an ImageWriter on the encoder input surface. */
+    private static final class ImageInput implements FelGlComposer.PlaneSink {
+        private final Image image;
+        private final int width;
+        private final int height;
+        String path;
+
+        ImageInput(Image image, int width, int height) {
+            this.image = image;
+            this.width = width;
+            this.height = height;
+        }
+
+        @Override
+        public void write(ByteBuffer y, int yRowBytes, ByteBuffer uv, int uvRowBytes) throws IOException {
+            if (image.getWidth() < width || image.getHeight() < height) {
+                throw new IOException("Image of " + image.getWidth() + "x" + image.getHeight() + " from the encoder surface");
             }
-            for (int row = 0; row < rows; row++) {
-                s.limit(row * srcStride + rowBytes);
-                s.position(row * srcStride);
-                d.position(row * dstStride);
-                d.put(s);
+            if (!copyToP010Image(image, y, yRowBytes, uv, uvRowBytes, width, height)) {
+                throw new IOException("Unexpected image layout from the encoder surface: " + describeImage(image));
             }
+            path = "ImageWriter P010 (" + describeImage(image) + ")";
+        }
+    }
+
+    /**
+     * Copies P010 planes into a P010 image (planes with pixel strides 2, 4, 4).
+     *
+     * @return false if the image has another layout (nothing copied)
+     */
+    static boolean copyToP010Image(Image image, ByteBuffer y, int yRowBytes, ByteBuffer uv, int uvRowBytes,
+                                   int width, int height) throws IOException {
+        final Image.Plane[] planes = image.getPlanes();
+        if (planes.length != 3 || planes[0].getPixelStride() != 2 || planes[1].getPixelStride() != 4
+                || planes[2].getPixelStride() != 4) {
+            return false;
+        }
+        copyRows(y, yRowBytes, planes[0].getBuffer(), planes[0].getRowStride(), height, width * 2);
+        final ByteBuffer u = planes[1].getBuffer();
+        final ByteBuffer v = planes[2].getBuffer();
+        final int uStride = planes[1].getRowStride();
+        final int vStride = planes[2].getRowStride();
+        final int rowBytes = width * 2;
+        for (int row = 0; row < height / 2; row++) {
+            final int dst = row * uStride;
+            final int count = Math.min(rowBytes, u.capacity() - dst);
+            if (count != rowBytes && count != rowBytes - 2) {
+                throw new IOException("Unexpected chroma plane size " + u.capacity() + " (row " + row + ")");
+            }
+            final ByteBuffer src = uv.duplicate();
+            src.position(row * uvRowBytes);
+            src.limit(row * uvRowBytes + count);
+            final ByteBuffer target = u.duplicate();
+            target.limit(target.capacity());
+            target.position(dst);
+            target.put(src);
+            if (count < rowBytes) {
+                // The U buffer ends at the last Cb sample: the last Cr sample goes through V.
+                final ByteBuffer last = uv.duplicate();
+                last.position(row * uvRowBytes + count);
+                last.limit(row * uvRowBytes + rowBytes);
+                final ByteBuffer vTarget = v.duplicate();
+                vTarget.limit(vTarget.capacity());
+                vTarget.position(row * vStride + (width / 2 - 1) * 4);
+                vTarget.put(last);
+            }
+        }
+        return true;
+    }
+
+    private static String describeImage(Image image) {
+        final StringBuilder sb = new StringBuilder("format 0x").append(Integer.toHexString(image.getFormat()))
+                .append(' ').append(image.getWidth()).append('x').append(image.getHeight());
+        try {
+            final Image.Plane[] planes = image.getPlanes();
+            sb.append(", ").append(planes.length).append(" planes, pixel/row strides");
+            for (Image.Plane plane : planes) {
+                sb.append(' ').append(plane.getPixelStride()).append('/').append(plane.getRowStride());
+            }
+        } catch (RuntimeException e) {
+            sb.append(", planes not readable (").append(describe(e)).append(')');
+        }
+        return sb.toString();
+    }
+
+    private static void copyRows(ByteBuffer src, int srcStride, ByteBuffer dst, int dstStride, int rows, int rowBytes) {
+        final ByteBuffer s = src.duplicate();
+        final ByteBuffer d = dst.duplicate();
+        d.limit(d.capacity());
+        if (srcStride == dstStride && (long) dstStride * rows <= d.capacity()) {
+            s.position(0);
+            s.limit(srcStride * rows);
+            d.position(0);
+            d.put(s);
+            return;
+        }
+        for (int row = 0; row < rows; row++) {
+            s.limit(row * srcStride + rowBytes);
+            s.position(row * srcStride);
+            d.position(row * dstStride);
+            d.put(s);
         }
     }
 
@@ -1235,10 +1759,10 @@ public final class FelTestRunner {
     // Codecs
 
     @Nullable
-    private static MediaCodecInfo findCodec(boolean encoder, int width, int height) {
+    private static MediaCodecInfo findDecoder(int width, int height) {
         MediaCodecInfo fallback = null;
         for (MediaCodecInfo info : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
-            if (info.isEncoder() != encoder || !supportsType(info, MIME_HEVC)) {
+            if (info.isEncoder() || !supportsType(info, MIME_HEVC)) {
                 continue;
             }
             final MediaCodecInfo.CodecCapabilities caps;
@@ -1255,15 +1779,6 @@ public final class FelTestRunner {
                     && !supportsProfile(caps, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10)) {
                 continue;
             }
-            if (encoder) {
-                boolean p010 = false;
-                for (int format : caps.colorFormats) {
-                    p010 |= format == COLOR_FORMAT_P010;
-                }
-                if (!p010) {
-                    continue;
-                }
-            }
             if (info.isHardwareAccelerated()) {
                 return info;
             }
@@ -1272,6 +1787,130 @@ public final class FelTestRunner {
             }
         }
         return fallback;
+    }
+
+    /**
+     * Writes every HEVC encoder of the device into the report and returns those that can encode
+     * 10-bit video of the given size, hardware first.
+     */
+    private List<MediaCodecInfo> listEncoders(int width, int height) {
+        final List<MediaCodecInfo> hardware = new ArrayList<>();
+        final List<MediaCodecInfo> software = new ArrayList<>();
+        line("HEVC encoders on this device:");
+        for (MediaCodecInfo info : new MediaCodecList(MediaCodecList.ALL_CODECS).getCodecInfos()) {
+            if (!info.isEncoder() || !supportsType(info, MIME_HEVC)) {
+                continue;
+            }
+            final StringBuilder sb = new StringBuilder("  ").append(info.getName());
+            if (info.isAlias()) {
+                sb.append(" (alias of ").append(info.getCanonicalName()).append(')');
+            }
+            sb.append(info.isHardwareAccelerated() ? ", hardware" : ", software");
+            final MediaCodecInfo.CodecCapabilities caps;
+            try {
+                caps = info.getCapabilitiesForType(MIME_HEVC);
+            } catch (RuntimeException e) {
+                line(sb.append(", capabilities not readable (").append(describe(e)).append(')').toString());
+                continue;
+            }
+            final MediaCodecInfo.VideoCapabilities video = caps.getVideoCapabilities();
+            final boolean sizeSupported = video != null && video.isSizeSupported(width, height);
+            final boolean main10 = supportsProfile(caps, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10)
+                    || supportsProfile(caps, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10)
+                    || supportsProfile(caps, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus);
+            sb.append(", ").append(width).append('x').append(height).append(sizeSupported ? " yes" : " NO");
+            sb.append(", profiles ").append(describeProfiles(caps));
+            sb.append(", inputs");
+            for (int format : caps.colorFormats) {
+                sb.append(' ').append(describeColorFormat(format));
+            }
+            if (video != null) {
+                sb.append(", max ").append(video.getBitrateRange().getUpper() / 1_000_000).append(" Mbit/s");
+            }
+            if (Build.VERSION.SDK_INT >= 33) {
+                sb.append(", HDR editing ").append(caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_HdrEditing)
+                        ? "yes" : "no");
+            }
+            line(sb.toString());
+            if (sizeSupported && main10 && !info.isAlias()) {
+                (info.isHardwareAccelerated() ? hardware : software).add(info);
+            }
+        }
+        hardware.addAll(software);
+        return hardware;
+    }
+
+    private static String describeProfiles(MediaCodecInfo.CodecCapabilities caps) {
+        final StringBuilder sb = new StringBuilder();
+        final List<Integer> seen = new ArrayList<>();
+        for (MediaCodecInfo.CodecProfileLevel level : caps.profileLevels) {
+            if (seen.contains(level.profile)) {
+                continue;
+            }
+            seen.add(level.profile);
+            if (sb.length() > 0) {
+                sb.append('/');
+            }
+            sb.append(profileName(level.profile));
+        }
+        return sb.length() > 0 ? sb.toString() : "none listed";
+    }
+
+    private static String profileName(int profile) {
+        switch (profile) {
+            case MediaCodecInfo.CodecProfileLevel.HEVCProfileMain:
+                return "Main";
+            case MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10:
+                return "Main10";
+            case MediaCodecInfo.CodecProfileLevel.HEVCProfileMainStill:
+                return "MainStill";
+            case MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10:
+                return "Main10HDR10";
+            case MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus:
+                return "Main10HDR10+";
+            default:
+                return "0x" + Integer.toHexString(profile);
+        }
+    }
+
+    static String describeColorFormat(int format) {
+        switch (format) {
+            case 19:
+                return "I420";
+            case 21:
+                return "NV12";
+            case COLOR_FORMAT_P010:
+                return "P010";
+            case 0x7F420888:
+                return "YUVFlexible";
+            case 0x7F000789:
+                return "Surface";
+            case 0x7F36A888:
+                return "RGBAFlexible";
+            case 0x7F36B888:
+                return "RGBFlexible";
+            case 0x7F00A000:
+                return "ABGR8888";
+            case 0x7F00AAA2:
+                return "ABGR2101010";
+            case -1:
+                return "not given";
+            default:
+                return "0x" + Integer.toHexString(format);
+        }
+    }
+
+    private static boolean listsColorFormat(MediaCodecInfo info, int colorFormat) {
+        try {
+            for (int format : info.getCapabilitiesForType(MIME_HEVC).colorFormats) {
+                if (format == colorFormat) {
+                    return true;
+                }
+            }
+        } catch (RuntimeException e) {
+            // not listed
+        }
+        return false;
     }
 
     private static boolean supportsType(MediaCodecInfo info, String mime) {
@@ -1342,6 +1981,52 @@ public final class FelTestRunner {
         }
     }
 
+    private static final class EncoderSetup {
+        final MediaCodec codec;
+        @Nullable final Surface inputSurface;
+
+        EncoderSetup(MediaCodec codec, @Nullable Surface inputSurface) {
+            this.codec = codec;
+            this.inputSurface = inputSurface;
+        }
+    }
+
+    /**
+     * Configures and starts an encoder (with an input surface if asked), asking first for maximum
+     * speed (falls back to the plain settings).
+     */
+    private static EncoderSetup configureEncoder(String name, MediaFormat format, boolean surfaceInput,
+                                                 StringBuilder notes) throws IOException {
+        for (int fast = 1; fast >= 0; fast--) {
+            MediaFormat attempt = format;
+            if (fast == 1) {
+                attempt = new MediaFormat(format);
+                attempt.setInteger(MediaFormat.KEY_PRIORITY, 1);
+                attempt.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE);
+            }
+            final MediaCodec codec = MediaCodec.createByCodecName(name);
+            Surface surface = null;
+            try {
+                codec.configure(attempt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                if (surfaceInput) {
+                    surface = codec.createInputSurface();
+                }
+                codec.start();
+                return new EncoderSetup(codec, surface);
+            } catch (RuntimeException e) {
+                if (surface != null) {
+                    surface.release();
+                }
+                codec.release();
+                if (fast == 0) {
+                    throw new IOException("Cannot start " + name + ": " + describe(e), e);
+                }
+                notes.append(", without the speed hint (").append(describe(e)).append(')');
+            }
+        }
+        throw new IllegalStateException();
+    }
+
     private static void releaseCodec(@Nullable MediaCodec codec) {
         if (codec == null) {
             return;
@@ -1364,6 +2049,28 @@ public final class FelTestRunner {
         if (format.containsKey(MediaFormat.KEY_COLOR_FORMAT)) {
             sb.append(" color format ").append(format.getInteger(MediaFormat.KEY_COLOR_FORMAT));
         }
+        return sb.toString();
+    }
+
+    private static String describeEncoderOutputFormat(MediaFormat format) {
+        final StringBuilder sb = new StringBuilder();
+        sb.append(format.getInteger(MediaFormat.KEY_WIDTH, -1)).append('x').append(format.getInteger(MediaFormat.KEY_HEIGHT, -1));
+        if (format.containsKey(MediaFormat.KEY_PROFILE)) {
+            sb.append(", profile ").append(profileName(format.getInteger(MediaFormat.KEY_PROFILE)));
+        }
+        final int standard = format.getInteger(MediaFormat.KEY_COLOR_STANDARD, 0);
+        final int transfer = format.getInteger(MediaFormat.KEY_COLOR_TRANSFER, 0);
+        final int range = format.getInteger(MediaFormat.KEY_COLOR_RANGE, 0);
+        sb.append(", colour ")
+                .append(standard == MediaFormat.COLOR_STANDARD_BT2020 ? "BT.2020"
+                        : standard == MediaFormat.COLOR_STANDARD_BT709 ? "BT.709" : "standard " + standard)
+                .append('/')
+                .append(transfer == MediaFormat.COLOR_TRANSFER_ST2084 ? "PQ"
+                        : transfer == MediaFormat.COLOR_TRANSFER_HLG ? "HLG"
+                        : transfer == MediaFormat.COLOR_TRANSFER_SDR_VIDEO ? "SDR" : "transfer " + transfer)
+                .append('/')
+                .append(range == MediaFormat.COLOR_RANGE_LIMITED ? "limited"
+                        : range == MediaFormat.COLOR_RANGE_FULL ? "full" : "range " + range);
         return sb.toString();
     }
 
@@ -1499,6 +2206,11 @@ public final class FelTestRunner {
 
     private static String describe(Throwable t) {
         final String message = t.getMessage();
-        return t.getClass().getSimpleName() + (message != null ? ": " + message : "");
+        String text = t.getClass().getSimpleName() + (message != null ? ": " + message : "");
+        if (t instanceof MediaCodec.CodecException) {
+            final MediaCodec.CodecException e = (MediaCodec.CodecException) t;
+            text += " (error 0x" + Integer.toHexString(e.getErrorCode()) + ", " + e.getDiagnosticInfo() + ")";
+        }
+        return text;
     }
 }

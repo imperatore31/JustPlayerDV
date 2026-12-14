@@ -53,12 +53,15 @@ public class FelTestActivity extends AppCompatActivity {
     private static final String KEY_URI_C = "uriC";
     private static final String KEY_REPORT = "report";
     private static final String KEY_SUCCESS = "success";
+    /** Report so far, kept while running in case the app is closed during the test. */
+    private static final String KEY_PARTIAL_REPORT = "partialReport";
 
     // The test keeps running if the screen is closed: its state lives here.
     private static volatile FelTestRunner runner;
     private static volatile int progressPhase;
     private static volatile int progressPercent;
     private static volatile String progressDetail = "";
+    private String savedPartialReport;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private SharedPreferences prefs;
@@ -222,11 +225,20 @@ public class FelTestActivity extends AppCompatActivity {
             final String detail = progressDetail;
             statusText.setText(getString(phaseText(progressPhase)) + (detail.isEmpty() ? "" : "\n" + detail));
             if (current != null) {
-                reportText.setText(current.getReport());
+                final String partial = current.getReport();
+                reportText.setText(partial);
+                if (!partial.equals(savedPartialReport)) {
+                    savedPartialReport = partial;
+                    prefs.edit().putString(KEY_PARTIAL_REPORT, partial).apply();
+                }
             }
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         } else {
-            final String report = prefs.getString(KEY_REPORT, null);
+            String report = prefs.getString(KEY_REPORT, null);
+            if (report == null && prefs.getString(KEY_PARTIAL_REPORT, null) != null) {
+                report = prefs.getString(KEY_PARTIAL_REPORT, "")
+                        + "\nINTERRUPTED: the app was closed during the test (it stopped after the last line above).\n";
+            }
             statusText.setText(report == null ? "" : getString(prefs.getBoolean(KEY_SUCCESS, false)
                     ? R.string.fel_test_done : R.string.fel_test_failed));
             reportText.setText(report == null ? "" : report);
@@ -299,7 +311,9 @@ public class FelTestActivity extends AppCompatActivity {
                 .putInt(KEY_DURATION, durationSeconds)
                 .putBoolean(KEY_FILE_C, fileCCheck.isChecked())
                 .remove(KEY_URI_A).remove(KEY_URI_B).remove(KEY_URI_C).remove(KEY_REPORT).remove(KEY_SUCCESS)
+                .remove(KEY_PARTIAL_REPORT)
                 .apply();
+        savedPartialReport = null;
 
         final FelTestRunner.Options options = new FelTestRunner.Options();
         options.source = Uri.parse(source);
@@ -321,7 +335,7 @@ public class FelTestActivity extends AppCompatActivity {
         final Thread thread = new Thread(() -> {
             final FelTestRunner.Result result = newRunner.run();
             final SharedPreferences.Editor editor = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit();
-            editor.putString(KEY_REPORT, result.report).putBoolean(KEY_SUCCESS, result.success);
+            editor.putString(KEY_REPORT, result.report).putBoolean(KEY_SUCCESS, result.success).remove(KEY_PARTIAL_REPORT);
             if (result.fileA != null) {
                 editor.putString(KEY_URI_A, result.fileA.toString());
             }
