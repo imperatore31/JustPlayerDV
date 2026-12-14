@@ -114,6 +114,8 @@ public final class FelTestRunner {
 
     private static final String MIME_HEVC = "video/hevc";
     private static final int COLOR_FORMAT_P010 = 54;
+    /** Qualcomm QOMX_COLOR_FORMATYUV420SemiPlanarP010Venus: P010 with the video hardware alignment. */
+    private static final int COLOR_FORMAT_QCOM_P010_VENUS = 0x7FA30C0A;
     private static final int TARGET_BITRATE = 120_000_000;
     private static final long MAX_DURATION_US = 180_000_000L;
     private static final long TIMEOUT_US = 5_000;
@@ -783,18 +785,24 @@ public final class FelTestRunner {
     private static final class Attempt {
         final MediaCodecInfo encoder;
         final InputPath path;
-        /** P010 among the input formats the encoder lists. */
+        /** Colour format of the P010 buffers (buffer path only). */
+        final int colorFormat;
+        /** The colour format is among the input formats the encoder lists. */
         final boolean listed;
 
-        Attempt(MediaCodecInfo encoder, InputPath path, boolean listed) {
+        Attempt(MediaCodecInfo encoder, InputPath path, int colorFormat, boolean listed) {
             this.encoder = encoder;
             this.path = path;
+            this.colorFormat = colorFormat;
             this.listed = listed;
         }
 
         String describe() {
-            return encoder.getName() + ", " + path.description
-                    + (path == InputPath.BUFFER_P010 && !listed ? " (P010 not listed by the encoder, trying anyway)" : "");
+            if (path == InputPath.BUFFER_P010) {
+                return encoder.getName() + ", P010 buffers in the " + describeColorFormat(colorFormat) + " format"
+                        + (listed ? "" : " (not listed by the encoder, trying anyway)");
+            }
+            return encoder.getName() + ", " + path.description;
         }
     }
 
@@ -830,14 +838,18 @@ public final class FelTestRunner {
             line("Decoders: " + blInfo.getName() + " (base layer), " + elInfo.getName() + " (enhancement layer)");
             for (MediaCodecInfo info : listEncoders(width, height)) {
                 final boolean listed = listsColorFormat(info, COLOR_FORMAT_P010);
+                final boolean venus = listsColorFormat(info, COLOR_FORMAT_QCOM_P010_VENUS);
                 if (listed) {
-                    attempts.add(new Attempt(info, InputPath.BUFFER_P010, true));
+                    attempts.add(new Attempt(info, InputPath.BUFFER_P010, COLOR_FORMAT_P010, true));
                 }
-                attempts.add(new Attempt(info, InputPath.IMAGE_WRITER_P010, listed));
-                if (!listed) {
-                    attempts.add(new Attempt(info, InputPath.BUFFER_P010, false));
+                if (venus) {
+                    attempts.add(new Attempt(info, InputPath.BUFFER_P010, COLOR_FORMAT_QCOM_P010_VENUS, true));
                 }
-                attempts.add(new Attempt(info, InputPath.GL_RGB10, listed));
+                attempts.add(new Attempt(info, InputPath.IMAGE_WRITER_P010, 0, false));
+                if (!listed && !venus) {
+                    attempts.add(new Attempt(info, InputPath.BUFFER_P010, COLOR_FORMAT_P010, false));
+                }
+                attempts.add(new Attempt(info, InputPath.GL_RGB10, 0, false));
             }
             if (attempts.isEmpty()) {
                 throw new IOException("No HEVC encoder with a 10-bit profile (Main10) for " + width + "x" + height
@@ -885,42 +897,88 @@ public final class FelTestRunner {
         String stage = "encoder setup";
         try {
             final MediaCodecInfo.CodecCapabilities caps = attempt.encoder.getCapabilitiesForType(MIME_HEVC);
+            if (verbose && attempt.encoder != lastDescribedEncoder) {
+                lastDescribedEncoder = attempt.encoder;
+                describeEncoder(attempt.encoder, width, height);
+            }
+            // The full settings first, then simpler ones if the encoder refuses them
             final int bitrate = Math.min(TARGET_BITRATE, caps.getVideoCapabilities().getBitrateRange().getUpper());
-            final MediaFormat encoderFormat = MediaFormat.createVideoFormat(MIME_HEVC, width, height);
-            encoderFormat.setInteger(MediaFormat.KEY_COLOR_FORMAT, path == InputPath.BUFFER_P010
-                    ? COLOR_FORMAT_P010 : MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-            encoderFormat.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
-            if (caps.getEncoderCapabilities().isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)) {
-                encoderFormat.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
-            }
-            encoderFormat.setFloat(MediaFormat.KEY_FRAME_RATE, (float) fps);
-            encoderFormat.setFloat(MediaFormat.KEY_I_FRAME_INTERVAL, 1f);
+            final boolean vbr = caps.getEncoderCapabilities().isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
             final byte[] hdrStaticInfo = videoFormat.colorInfo != null ? videoFormat.colorInfo.hdrStaticInfo : null;
-            final boolean hdr10Profile = hdrStaticInfo != null
+            final boolean hdr10Available = hdrStaticInfo != null
                     && supportsProfile(caps, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10);
-            encoderFormat.setInteger(MediaFormat.KEY_PROFILE, hdr10Profile
-                    ? MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10 : MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10);
-            if (hdr10Profile) {
-                encoderFormat.setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, ByteBuffer.wrap(hdrStaticInfo));
+            final int inputColorFormat = path == InputPath.BUFFER_P010 ? attempt.colorFormat
+                    : MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface;
+            final List<String> tried = new ArrayList<>();
+            final StringBuilder refused = new StringBuilder();
+            String settings = null;
+            for (int variant = 0; variant < 7 && encoder == null; variant++) {
+                final boolean speedHint = variant == 0;
+                final boolean hdr10 = hdr10Available && variant <= 1;
+                final boolean withProfile = variant <= 5;
+                final boolean withLevel = variant <= 2;
+                final boolean colourAndMode = variant <= 3;
+                final int rate = variant >= 5 ? Math.min(bitrate, 40_000_000) : bitrate;
+                final int profile = hdr10 ? MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10
+                        : MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10;
+                final int level = withProfile && withLevel ? chooseLevel(caps, profile) : 0;
+                final MediaFormat format = MediaFormat.createVideoFormat(MIME_HEVC, width, height);
+                format.setInteger(MediaFormat.KEY_COLOR_FORMAT, inputColorFormat);
+                format.setInteger(MediaFormat.KEY_BIT_RATE, rate);
+                if (colourAndMode && vbr) {
+                    format.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
+                }
+                format.setFloat(MediaFormat.KEY_FRAME_RATE, (float) fps);
+                format.setFloat(MediaFormat.KEY_I_FRAME_INTERVAL, 1f);
+                if (withProfile) {
+                    format.setInteger(MediaFormat.KEY_PROFILE, profile);
+                    if (level > 0) {
+                        format.setInteger(MediaFormat.KEY_LEVEL, level);
+                    }
+                }
+                if (hdr10) {
+                    format.setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, ByteBuffer.wrap(hdrStaticInfo));
+                }
+                if (colourAndMode) {
+                    format.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020);
+                    format.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084);
+                    format.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);
+                }
+                if (speedHint) {
+                    format.setInteger(MediaFormat.KEY_PRIORITY, 1);
+                    format.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE);
+                }
+                final String description = String.format(Locale.ROOT, "%s, %.0f Mbit/s%s%s%s%s%s",
+                        withProfile ? profileName(profile) + (level > 0 ? " level " + levelName(level) : "") : "no profile",
+                        rate / 1e6, colourAndMode && vbr ? " VBR" : "", hdr10 ? ", HDR10 info" : "",
+                        colourAndMode ? ", BT.2020 PQ limited" : ", no colour info",
+                        speedHint ? ", speed hint" : "", ", keyframe every second");
+                if (tried.contains(format.toString())) {
+                    continue;
+                }
+                tried.add(format.toString());
+                try {
+                    encoder = startEncoder(attempt.encoder.getName(), format, path != InputPath.BUFFER_P010);
+                    settings = description;
+                } catch (IOException e) {
+                    refused.append("\n   refused: ").append(description).append(" -> ").append(e.getMessage());
+                }
             }
-            encoderFormat.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020);
-            encoderFormat.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084);
-            encoderFormat.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);
-            final StringBuilder notes = new StringBuilder();
-            encoder = configureEncoder(attempt.encoder.getName(), encoderFormat, path != InputPath.BUFFER_P010, notes);
+            if (verbose && refused.length() > 0) {
+                line(refused.substring(1));
+            }
+            if (encoder == null) {
+                throw new AttemptFailed("the encoder refused every setting tried", null);
+            }
             final MediaCodec codec = encoder.codec;
             if (verbose) {
-                if (attempt.encoder != lastDescribedEncoder) {
-                    lastDescribedEncoder = attempt.encoder;
-                    describeEncoder(attempt.encoder, width, height);
-                }
-                line(String.format(Locale.ROOT, "Encoder settings: %.0f Mbit/s VBR, %s, keyframe every second%s",
-                        bitrate / 1e6, hdr10Profile ? "Main10 HDR10" : "Main10", notes));
+                line("Encoder settings: " + settings);
             }
             if (path == InputPath.BUFFER_P010) {
                 final int inputColor = codec.getInputFormat().getInteger(MediaFormat.KEY_COLOR_FORMAT, -1);
-                if (inputColor != COLOR_FORMAT_P010) {
-                    throw new AttemptFailed("the encoder input format is " + describeColorFormat(inputColor) + ", not P010", null);
+                if (inputColor != attempt.colorFormat) {
+                    throw new AttemptFailed("the encoder input format is " + describeColorFormat(inputColor) + ", not "
+                            + describeColorFormat(attempt.colorFormat), null);
                 }
             }
 
@@ -1179,7 +1237,8 @@ public final class FelTestRunner {
                         }
 
                         if (path == InputPath.BUFFER_P010) {
-                            final EncoderInput sink = new EncoderInput(codec, encoderIndex, width, height);
+                            final EncoderInput sink = new EncoderInput(codec, encoderIndex, width, height,
+                                    attempt.colorFormat != COLOR_FORMAT_P010);
                             composer.compose(params, sink, composeTimes);
                             inputPath = sink.path;
                             codec.queueInputBuffer(encoderIndex, 0, sink.size, blTime, 0);
@@ -1600,14 +1659,17 @@ public final class FelTestRunner {
         private final int index;
         private final int width;
         private final int height;
+        /** Queue the whole buffer (vendor formats sized for the video hardware). */
+        private final boolean wholeBuffer;
         int size;
         String path;
 
-        EncoderInput(MediaCodec encoder, int index, int width, int height) {
+        EncoderInput(MediaCodec encoder, int index, int width, int height, boolean wholeBuffer) {
             this.encoder = encoder;
             this.index = index;
             this.width = width;
             this.height = height;
+            this.wholeBuffer = wholeBuffer;
         }
 
         @Override
@@ -1646,8 +1708,9 @@ public final class FelTestRunner {
             final ByteBuffer uvTarget = buffer.duplicate();
             uvTarget.position(uvOffset);
             copyRows(uv, uvRowBytes, uvTarget.slice(), stride, height / 2, width * 2);
-            size = total;
-            path = "ByteBuffer P010 (stride " + stride + ", slice height " + sliceHeight + ")";
+            size = wholeBuffer ? buffer.capacity() : total;
+            path = "ByteBuffer P010 (stride " + stride + ", slice height " + sliceHeight + ", buffer " + buffer.capacity()
+                    + " bytes, " + size + " queued)";
         }
     }
 
@@ -1893,6 +1956,20 @@ public final class FelTestRunner {
                 return "ABGR8888";
             case 0x7F00AAA2:
                 return "ABGR2101010";
+            case 0x7FA30C00:
+                return "QC-NV21";
+            case 0x7FA30C04:
+                return "QC-NV12";
+            case 0x7FA30C06:
+                return "QC-NV12-UBWC";
+            case 0x7FA30C07:
+                return "QC-RGBA8888";
+            case 0x7FA30C08:
+                return "QC-RGBA8888-UBWC";
+            case 0x7FA30C09:
+                return "QC-TP10-UBWC";
+            case COLOR_FORMAT_QCOM_P010_VENUS:
+                return "QC-P010";
             case -1:
                 return "not given";
             default:
@@ -1991,40 +2068,52 @@ public final class FelTestRunner {
         }
     }
 
-    /**
-     * Configures and starts an encoder (with an input surface if asked), asking first for maximum
-     * speed (falls back to the plain settings).
-     */
-    private static EncoderSetup configureEncoder(String name, MediaFormat format, boolean surfaceInput,
-                                                 StringBuilder notes) throws IOException {
-        for (int fast = 1; fast >= 0; fast--) {
-            MediaFormat attempt = format;
-            if (fast == 1) {
-                attempt = new MediaFormat(format);
-                attempt.setInteger(MediaFormat.KEY_PRIORITY, 1);
-                attempt.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE);
+    /** Configures and starts an encoder, with an input surface if asked. */
+    private static EncoderSetup startEncoder(String name, MediaFormat format, boolean surfaceInput) throws IOException {
+        final MediaCodec codec = MediaCodec.createByCodecName(name);
+        Surface surface = null;
+        String step = "configure";
+        try {
+            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            if (surfaceInput) {
+                step = "createInputSurface";
+                surface = codec.createInputSurface();
             }
-            final MediaCodec codec = MediaCodec.createByCodecName(name);
-            Surface surface = null;
-            try {
-                codec.configure(attempt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-                if (surfaceInput) {
-                    surface = codec.createInputSurface();
-                }
-                codec.start();
-                return new EncoderSetup(codec, surface);
-            } catch (RuntimeException e) {
-                if (surface != null) {
-                    surface.release();
-                }
-                codec.release();
-                if (fast == 0) {
-                    throw new IOException("Cannot start " + name + ": " + describe(e), e);
-                }
-                notes.append(", without the speed hint (").append(describe(e)).append(')');
+            step = "start";
+            codec.start();
+            return new EncoderSetup(codec, surface);
+        } catch (RuntimeException e) {
+            if (surface != null) {
+                surface.release();
+            }
+            codec.release();
+            throw new IOException(step + ": " + describe(e), e);
+        }
+    }
+
+    /**
+     * HEVC level for the encoder: 5.1 High tier (4K up to 60 fps, 160 Mbit/s, as UHD Blu-ray) if the
+     * encoder goes that far for the profile, else the highest it lists.
+     */
+    private static int chooseLevel(MediaCodecInfo.CodecCapabilities caps, int profile) {
+        int max = 0;
+        for (MediaCodecInfo.CodecProfileLevel level : caps.profileLevels) {
+            if (level.profile == profile) {
+                max = Math.max(max, level.level);
             }
         }
-        throw new IllegalStateException();
+        return max >= MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel51
+                ? MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel51 : max;
+    }
+
+    /** "5.1 High" for HEVCHighTierLevel51 (the constants are powers of two: Main/High for each level). */
+    static String levelName(int level) {
+        final String[] levels = {"1", "2", "2.1", "3", "3.1", "4", "4.1", "5", "5.1", "5.2", "6", "6.1", "6.2"};
+        final int bit = Integer.numberOfTrailingZeros(level);
+        if (Integer.bitCount(level) != 1 || bit / 2 >= levels.length) {
+            return "0x" + Integer.toHexString(level);
+        }
+        return levels[bit / 2] + (bit % 2 == 0 ? " Main" : " High");
     }
 
     private static void releaseCodec(@Nullable MediaCodec codec) {
