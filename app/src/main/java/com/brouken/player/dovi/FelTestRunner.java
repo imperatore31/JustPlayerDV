@@ -129,6 +129,8 @@ public final class FelTestRunner {
     private static final int[] PROBE_FRAMES = {0, 24, 240};
     /** A progress line in the report every 15 s of video (speed, memory, temperature). */
     private static final int STATUS_FRAMES = 360;
+    /** File B: how much the FEL layer changes the picture, measured every 10 s of video. */
+    private static final int FEL_EFFECT_FRAMES = 240;
 
     private final Context context;
     private final File cacheDir;
@@ -1085,6 +1087,8 @@ public final class FelTestRunner {
             String checkResult = null;
             boolean bitDepthChecked = false;
             line("Status at the start: " + systemStatus());
+            final FelEffect felEffect = new FelEffect();
+            long measureNs = 0;
             long segmentStartNs = System.nanoTime();
             int segmentStartFrame = 0;
 
@@ -1297,6 +1301,15 @@ public final class FelTestRunner {
                             composer.renderToOutput(blTime * 1000);
                             composeTimes[2] += System.nanoTime() - outputStart;
                         }
+                        if (verbose && composed % FEL_EFFECT_FRAMES == 0) {
+                            // The same frame without the FEL layer, after the encoder got it (not timed)
+                            final long measureStart = System.nanoTime();
+                            final FelGlComposer.Planes with = composed == 0 && composedPlanes != null
+                                    ? composedPlanes : composer.readComposedPlanes();
+                            composer.compose(params.withoutResidual(), null, new long[3]);
+                            felEffect.add(with, composer.readComposedPlanes());
+                            measureNs += System.nanoTime() - measureStart;
+                        }
                     } finally {
                         if (image != null) {
                             image.close();
@@ -1384,7 +1397,7 @@ public final class FelTestRunner {
             writer.finish();
             output.publish();
             published = true;
-            final double seconds = (System.nanoTime() - passStarted) / 1e9;
+            final double seconds = (System.nanoTime() - passStarted - measureNs) / 1e9;
             final double clipSeconds = frames.size() * frameDurationUs / 1e6;
             final double speed = composed / seconds;
             line(String.format(Locale.ROOT, "%s: %d frames, %.1f MB, %.1f Mbit/s", output.name,
@@ -1398,6 +1411,9 @@ public final class FelTestRunner {
                         composeTimes[0] / 1e6 / composed, composeTimes[1] / 1e6 / composed,
                         path == InputPath.GL_RGB10 ? "drawing for the encoder" : "copy to the encoder",
                         composeTimes[2] / 1e6 / composed, latchNs / 1e6 / composed, waitEncoderNs / 1e6 / composed));
+            }
+            if (verbose && felEffect.frames > 0) {
+                line(felEffect.describe());
             }
             if (verbose) {
                 calibrationReported = true;
@@ -1646,6 +1662,77 @@ public final class FelTestRunner {
                     .append(Math.abs(dx) * 2).append(" pixels");
         }
         return sb.toString();
+    }
+
+    /**
+     * How much the FEL layer changes the picture: the same frames rebuilt with and without it,
+     * compared over the whole picture (luma at the chroma positions, in 10-bit codes).
+     */
+    static final class FelEffect {
+        int frames;
+        private final long[] samples = new long[2];
+        private final long[] sum = new long[2];
+        private final int[] max = new int[2];
+        private final long[] twoOrMore = new long[2];
+        private final long[] eightOrMore = new long[2];
+
+        void add(FelGlComposer.Planes with, FelGlComposer.Planes without) {
+            frames++;
+            add(0, with.y, without.y);
+            add(1, with.cb, without.cb);
+            add(1, with.cr, without.cr);
+        }
+
+        private void add(int plane, short[] a, short[] b) {
+            final int n = Math.min(a.length, b.length);
+            long total = 0;
+            int largest = max[plane];
+            long two = 0;
+            long eight = 0;
+            for (int i = 0; i < n; i++) {
+                final int d = Math.abs(a[i] - b[i]);
+                total += d;
+                if (d > largest) {
+                    largest = d;
+                }
+                if (d >= 2) {
+                    two++;
+                    if (d >= 8) {
+                        eight++;
+                    }
+                }
+            }
+            samples[plane] += n;
+            sum[plane] += total;
+            max[plane] = largest;
+            twoOrMore[plane] += two;
+            eightOrMore[plane] += eight;
+        }
+
+        double share(long[] counts, int plane) {
+            return samples[plane] > 0 ? 100.0 * counts[plane] / samples[plane] : 0;
+        }
+
+        String describe() {
+            final double two = Math.max(share(twoOrMore, 0), share(twoOrMore, 1));
+            final double eight = Math.max(share(eightOrMore, 0), share(eightOrMore, 1));
+            final String verdict;
+            if (two < 1 && eight < 0.1) {
+                verdict = "almost none: the FEL layer of this film changes the picture very little, B looks like A";
+            } else if (eight < 1) {
+                verdict = "small: some details change a little";
+            } else {
+                verdict = "clear: the FEL layer changes visible parts of the picture";
+            }
+            return String.format(Locale.ROOT, "FEL effect (%d whole frames rebuilt with and without the FEL layer): %s; %s -> %s",
+                    frames, describe("luma", 0), describe("chroma", 1), verdict);
+        }
+
+        private String describe(String name, int plane) {
+            return String.format(Locale.ROOT, "%s average %.2f codes, max %d, 2+ codes on %.1f%% of the picture, 8+ on %.2f%%",
+                    name, samples[plane] > 0 ? (double) sum[plane] / samples[plane] : 0, max[plane],
+                    share(twoOrMore, plane), share(eightOrMore, plane));
+        }
     }
 
     /** Takes the encoder output, with the profile 8.1 RPU of each frame, into the MKV file (own thread). */
