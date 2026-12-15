@@ -6,6 +6,11 @@ on:
     # Documentation, website, release notes and workflow changes don't produce a new app version
     paths-ignore: ['**.md', '.github/ISSUE_TEMPLATE/**', 'docs/**', '.github/workflows/**', '.github/scripts/**']
   workflow_dispatch:
+    inputs:
+      public:
+        description: 'Publish this build as a public release (otherwise it is a private draft)'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -92,8 +97,13 @@ jobs:
         if: github.ref == 'refs/heads/main'
         run: sh .github/scripts/release-body.sh "1.0.${{ github.run_number }}" "${{ github.sha }}" > "$RUNNER_TEMP/release-body.md"
 
-      # Only builds of main go to the Releases page. Older releases are kept (with their download
-      # counts); make_latest makes /releases/latest point to the new one.
+      # Only builds of main go to the Releases page. Test versions are private drafts: only people
+      # with write access to the repository see them (logged in to GitHub), the public page and
+      # /releases/latest keep showing the last public version. A build is public only when the
+      # workflow is started by hand with "public" ticked. A draft can be made public later with
+      #   gh api -X PATCH repos/OWNER/REPO/releases/ID -F draft=false -f make_latest=true
+      # (its tag is created then, on the commit it was built from).
+      # Older releases are kept (with their download counts).
       - name: Publish the APK on the Releases page
         if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
@@ -101,7 +111,8 @@ jobs:
           tag_name: v1.0.${{ github.run_number }}
           target_commitish: ${{ github.sha }}
           name: DV Player 1.0.${{ github.run_number }}${{ steps.signing.outputs.official != 'true' && ' (test key)' || '' }}
-          make_latest: true
+          draft: ${{ inputs.public != true }}
+          make_latest: ${{ inputs.public == true && 'true' || 'false' }}
           body_path: ${{ runner.temp }}/release-body.md
           files: dist/*.apk
 
