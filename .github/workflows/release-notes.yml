@@ -47,5 +47,13 @@ jobs:
             --jq '.[0] | "\(.id) \(.tag_name) \(.target_commitish)"' > "$RUNNER_TEMP/newest.txt"
           read -r id tag target < "$RUNNER_TEMP/newest.txt"
           commit=$(git rev-list -n 1 "$tag" 2>/dev/null || git rev-parse "$target")
+          # The notes describe main: if the app changed after that release (e.g. newer test versions
+          # were deleted), they would describe things it doesn't have, so its text is left alone.
+          for f in $(git diff --name-only "$commit" "$GITHUB_SHA"); do
+            case "$f" in
+              *.md|.github/ISSUE_TEMPLATE/*|docs/*|.github/workflows/*|.github/scripts/*) ;;
+              *) echo "::notice::The app changed after $tag: its text is not changed."; exit 0 ;;
+            esac
+          done
           sh .github/scripts/release-body.sh "${tag#v}" "$commit" > "$RUNNER_TEMP/release-body.md"
           gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F "body=@$RUNNER_TEMP/release-body.md" > /dev/null
