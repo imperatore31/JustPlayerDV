@@ -117,6 +117,8 @@ public final class FelTestRunner {
     /** Qualcomm QOMX_COLOR_FORMATYUV420SemiPlanarP010Venus: P010 with the video hardware alignment. */
     private static final int COLOR_FORMAT_QCOM_P010_VENUS = 0x7FA30C0A;
     private static final int TARGET_BITRATE = 120_000_000;
+    /** Constant bitrate for B and C: twice a UHD Blu-ray base layer, so that re-encoding loses little. */
+    private static final int CBR_BITRATE = 100_000_000;
     private static final long MAX_DURATION_US = 180_000_000L;
     private static final long TIMEOUT_US = 5_000;
     private static final int[] PROBE_FRAMES = {0, 24, 240};
@@ -912,20 +914,25 @@ public final class FelTestRunner {
             final List<String> tried = new ArrayList<>();
             final StringBuilder refused = new StringBuilder();
             String settings = null;
-            for (int variant = 0; variant < 7 && encoder == null; variant++) {
-                final boolean speedHint = variant == 0;
+            // Constant bitrate first: with VBR the Qualcomm encoder used only a fifth of the bitrate asked
+            final boolean cbr = caps.getEncoderCapabilities().isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR);
+            for (int variant = cbr ? -1 : 0; variant < 7 && encoder == null; variant++) {
+                final boolean constant = variant < 0;
+                final boolean speedHint = variant <= 0;
                 final boolean hdr10 = hdr10Available && variant <= 1;
                 final boolean withProfile = variant <= 5;
                 final boolean withLevel = variant <= 2;
                 final boolean colourAndMode = variant <= 3;
-                final int rate = variant >= 5 ? Math.min(bitrate, 40_000_000) : bitrate;
+                final int rate = constant ? Math.min(CBR_BITRATE, bitrate) : variant >= 5 ? Math.min(bitrate, 40_000_000) : bitrate;
                 final int profile = hdr10 ? MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10
                         : MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10;
                 final int level = withProfile && withLevel ? chooseLevel(caps, profile) : 0;
                 final MediaFormat format = MediaFormat.createVideoFormat(MIME_HEVC, width, height);
                 format.setInteger(MediaFormat.KEY_COLOR_FORMAT, inputColorFormat);
                 format.setInteger(MediaFormat.KEY_BIT_RATE, rate);
-                if (colourAndMode && vbr) {
+                if (constant) {
+                    format.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR);
+                } else if (colourAndMode && vbr) {
                     format.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
                 }
                 format.setFloat(MediaFormat.KEY_FRAME_RATE, (float) fps);
@@ -950,7 +957,7 @@ public final class FelTestRunner {
                 }
                 final String description = String.format(Locale.ROOT, "%s, %.0f Mbit/s%s%s%s%s%s",
                         withProfile ? profileName(profile) + (level > 0 ? " level " + levelName(level) : "") : "no profile",
-                        rate / 1e6, colourAndMode && vbr ? " VBR" : "", hdr10 ? ", HDR10 info" : "",
+                        rate / 1e6, constant ? " CBR" : colourAndMode && vbr ? " VBR" : "", hdr10 ? ", HDR10 info" : "",
                         colourAndMode ? ", BT.2020 PQ limited" : ", no colour info",
                         speedHint ? ", speed hint" : "", ", keyframe every second");
                 if (tried.contains(format.toString())) {
@@ -1054,8 +1061,8 @@ public final class FelTestRunner {
             String blOutputFormat = null;
             String elOutputFormat = null;
             String inputPath = path == InputPath.GL_RGB10 ? "GPU 10-bit RGB (" + composer.getOutputDescription() + ")" : null;
-            int[] composedCodes = null;
-            long composedCodesTimeUs = 0;
+            FelGlComposer.Planes composedPlanes = null;
+            long composedPlanesTimeUs = 0;
             // 0: to do, 1: done, 2: to do after the decoders are released
             int checkState = 0;
             String checkResult = null;
@@ -1077,13 +1084,13 @@ public final class FelTestRunner {
                         throw new AttemptFailed("the encoder made " + encoderOutput.bitDepth + "-bit video, not 10-bit", null);
                     }
                 }
-                if (checkState == 0 && composedCodes != null && encoderOutput.firstFrame != null) {
-                    if (encoderOutput.firstFrameTimeUs != composedCodesTimeUs) {
+                if (checkState == 0 && composedPlanes != null && encoderOutput.firstFrame != null) {
+                    if (encoderOutput.firstFrameTimeUs != composedPlanesTimeUs) {
                         checkState = 1;
                         checkResult = "not done (the first encoded frame is not the first composed one)";
                     } else {
                         try {
-                            checkResult = checkEncodedPicture(composer, blInfo, encoderOutput, composedCodes);
+                            checkResult = checkEncodedPicture(composer, blInfo, encoderOutput, composedPlanes);
                             checkState = 1;
                         } catch (AttemptFailed failed) {
                             throw failed;
@@ -1238,7 +1245,7 @@ public final class FelTestRunner {
 
                         if (path == InputPath.BUFFER_P010) {
                             final EncoderInput sink = new EncoderInput(codec, encoderIndex, width, height,
-                                    attempt.colorFormat != COLOR_FORMAT_P010);
+                                    attempt.colorFormat == COLOR_FORMAT_QCOM_P010_VENUS);
                             composer.compose(params, sink, composeTimes);
                             inputPath = sink.path;
                             codec.queueInputBuffer(encoderIndex, 0, sink.size, blTime, 0);
@@ -1262,8 +1269,8 @@ public final class FelTestRunner {
                             composer.compose(params, null, composeTimes);
                         }
                         if (composed == 0) {
-                            composedCodes = composer.readComposedCodes();
-                            composedCodesTimeUs = blTime;
+                            composedPlanes = composer.readComposedPlanes();
+                            composedPlanesTimeUs = blTime;
                         }
                         if (path == InputPath.GL_RGB10) {
                             final long outputStart = System.nanoTime();
@@ -1325,10 +1332,10 @@ public final class FelTestRunner {
                 releaseCodec(elDecoder);
                 elDecoder = null;
                 stage = "check";
-                if (composedCodes != null && encoderOutput.firstFrame != null
-                        && encoderOutput.firstFrameTimeUs == composedCodesTimeUs) {
+                if (composedPlanes != null && encoderOutput.firstFrame != null
+                        && encoderOutput.firstFrameTimeUs == composedPlanesTimeUs) {
                     try {
-                        checkResult = checkEncodedPicture(composer, blInfo, encoderOutput, composedCodes);
+                        checkResult = checkEncodedPicture(composer, blInfo, encoderOutput, composedPlanes);
                     } catch (AttemptFailed failed) {
                         throw failed;
                     } catch (Exception e) {
@@ -1428,13 +1435,13 @@ public final class FelTestRunner {
 
     /**
      * Decodes the first encoded frame onto the composer's check surface and compares it with the
-     * composed picture at the probe points.
+     * composed picture.
      *
      * @throws AttemptFailed if the encoded picture is clearly not the composed one
      * @throws Exception if the check could not be done
      */
     private String checkEncodedPicture(FelGlComposer composer, MediaCodecInfo decoderInfo, EncoderOutput out,
-                                       int[] expected) throws Exception {
+                                       FelGlComposer.Planes expected) throws Exception {
         final byte[] frame = out.firstFrame;
         final byte[] config = out.config;
         final MediaFormat format = MediaFormat.createVideoFormat(MIME_HEVC, videoFormat.width, videoFormat.height);
@@ -1480,34 +1487,136 @@ public final class FelTestRunner {
         } finally {
             releaseCodec(decoder);
         }
-        final int[] actual = composer.readCheckCodes();
+        final PlaneComparison comparison = comparePlanes(expected, composer.readCheckPlanes());
+        if (comparison.wrong) {
+            throw new AttemptFailed("the encoded picture is not the composed one: " + comparison.text, null);
+        }
+        return comparison.text;
+    }
+
+    static final class PlaneComparison {
+        boolean wrong;
+        String text;
+        double meanLuma;
+        double meanChroma;
+        /** Best match of the encoded colours with the composed ones moved by (shiftX, shiftY) chroma samples. */
+        int shiftX;
+        int shiftY;
+    }
+
+    /**
+     * Compares a decoded picture with the composed one on the whole chroma grid, and looks for
+     * colours moved against the picture (a wrong chroma plane offset or stride).
+     */
+    static PlaneComparison comparePlanes(FelGlComposer.Planes expected, FelGlComposer.Planes actual) {
+        final int w = expected.width;
+        final int h = expected.height;
+        final int n = w * h;
         long sumLuma = 0;
         long sumChroma = 0;
+        long sumBottom = 0;
         int maxLuma = 0;
         int maxChroma = 0;
-        final int n = FelGlComposer.PROBES;
+        final int bottomRows = Math.min(16, h);
         for (int i = 0; i < n; i++) {
-            final int luma = Math.abs(actual[i * 3] - expected[i * 3]);
-            final int cb = Math.abs(actual[i * 3 + 1] - expected[i * 3 + 1]);
-            final int cr = Math.abs(actual[i * 3 + 2] - expected[i * 3 + 2]);
+            final int luma = Math.abs(actual.y[i] - expected.y[i]);
+            final int cb = Math.abs(actual.cb[i] - expected.cb[i]);
+            final int cr = Math.abs(actual.cr[i] - expected.cr[i]);
             sumLuma += luma;
             sumChroma += cb + cr;
+            if (i >= (h - bottomRows) * w) {
+                sumBottom += cb + cr;
+            }
             maxLuma = Math.max(maxLuma, luma);
             maxChroma = Math.max(maxChroma, Math.max(cb, cr));
         }
-        final double meanLuma = (double) sumLuma / n;
-        final double meanChroma = (double) sumChroma / (2 * n);
-        final String verdict = meanLuma <= 6 && meanChroma <= 6 ? "OK"
-                : meanLuma <= 20 && meanChroma <= 20 ? "worse than expected, compare by eye" : "WRONG";
-        final int[] p = FelGlComposer.probePoint(1, videoFormat.width, videoFormat.height);
-        final String text = String.format(Locale.ROOT, "average difference luma %.1f (max %d), chroma %.1f (max %d) 10-bit codes"
-                        + " on %d points -> %s; e.g. (%d,%d) composed Y/Cb/Cr %d/%d/%d, encoded %d/%d/%d",
-                meanLuma, maxLuma, meanChroma, maxChroma, n, verdict, p[0], p[1],
-                expected[3], expected[4], expected[5], actual[3], actual[4], actual[5]);
-        if (verdict.equals("WRONG")) {
-            throw new AttemptFailed("the encoded picture is not the composed one: " + text, null);
+        final PlaneComparison result = new PlaneComparison();
+        result.meanLuma = (double) sumLuma / n;
+        result.meanChroma = sumChroma / (2.0 * n);
+        final double meanBottom = sumBottom / (2.0 * bottomRows * w);
+
+        // Colour error with the composed chroma moved by (dx, dy), on the same interior points
+        final int marginX = 8;
+        final int marginY = 24;
+        double errorAtZero = 0;
+        double bestError = 0;
+        if (w > 2 * marginX + 1 && h > 2 * marginY + 1) {
+            errorAtZero = chromaError(expected, actual, 0, 0, marginX, marginY);
+            bestError = errorAtZero;
+            for (int dy = -marginY; dy <= marginY; dy++) {
+                final double error = dy == 0 ? errorAtZero : chromaError(expected, actual, 0, dy, marginX, marginY);
+                if (error < bestError) {
+                    bestError = error;
+                    result.shiftX = 0;
+                    result.shiftY = dy;
+                }
+            }
+            for (int dx = -marginX; dx <= marginX; dx++) {
+                if (dx == 0) {
+                    continue;
+                }
+                final double error = chromaError(expected, actual, dx, 0, marginX, marginY);
+                if (error < bestError) {
+                    bestError = error;
+                    result.shiftX = dx;
+                    result.shiftY = 0;
+                }
+            }
         }
-        return text;
+        final boolean moved = (result.shiftX != 0 || result.shiftY != 0) && errorAtZero > 0.75 && bestError < 0.7 * errorAtZero;
+        result.wrong = moved || result.meanLuma > 8 || result.meanChroma > 8;
+        final String verdict;
+        if (moved) {
+            verdict = "WRONG, the colours are moved " + describeShift(result.shiftX, result.shiftY) + " against the picture";
+        } else if (result.wrong) {
+            verdict = "WRONG";
+        } else if (result.meanLuma <= 3 && result.meanChroma <= 3) {
+            verdict = "OK";
+        } else {
+            verdict = "worse than expected, compare by eye";
+        }
+        final int centre = (h / 2) * w + w / 2;
+        result.text = String.format(Locale.ROOT, "whole picture, average difference luma %.1f (max %d), chroma %.1f (max %d),"
+                        + " chroma in the last %d rows %.1f (10-bit codes); colours best matched %s (error %.2f, %.2f in place)"
+                        + " -> %s; centre composed Y/Cb/Cr %d/%d/%d, encoded %d/%d/%d",
+                result.meanLuma, maxLuma, result.meanChroma, maxChroma, bottomRows * 2, meanBottom,
+                result.shiftX == 0 && result.shiftY == 0 ? "in place" : describeShift(result.shiftX, result.shiftY),
+                bestError, errorAtZero, verdict,
+                expected.y[centre], expected.cb[centre], expected.cr[centre], actual.y[centre], actual.cb[centre], actual.cr[centre]);
+        return result;
+    }
+
+    /** Mean Cb/Cr difference between actual(x, y) and expected(x + dx, y + dy) on a grid of interior points. */
+    private static double chromaError(FelGlComposer.Planes expected, FelGlComposer.Planes actual, int dx, int dy,
+                                      int marginX, int marginY) {
+        final int w = expected.width;
+        final int h = expected.height;
+        final int stepX = Math.max(1, (w - 2 * marginX) / 240);
+        final int stepY = Math.max(1, (h - 2 * marginY) / 270);
+        long sum = 0;
+        long count = 0;
+        for (int y = marginY; y < h - marginY; y += stepY) {
+            for (int x = marginX; x < w - marginX; x += stepX) {
+                final int a = y * w + x;
+                final int e = (y + dy) * w + x + dx;
+                sum += Math.abs(actual.cb[a] - expected.cb[e]) + Math.abs(actual.cr[a] - expected.cr[e]);
+                count++;
+            }
+        }
+        return count > 0 ? sum / (2.0 * count) : 0;
+    }
+
+    /** Where the encoded colours are, against the composed picture (shift in chroma samples, 2 pixels each). */
+    private static String describeShift(int dx, int dy) {
+        final StringBuilder sb = new StringBuilder();
+        if (dy != 0) {
+            sb.append(dy > 0 ? "up" : "down").append(" by ").append(Math.abs(dy) * 2).append(" pixels");
+        }
+        if (dx != 0) {
+            sb.append(sb.length() > 0 ? " and " : "").append(dx > 0 ? "left" : "right").append(" by ")
+                    .append(Math.abs(dx) * 2).append(" pixels");
+        }
+        return sb.toString();
     }
 
     /** Takes the encoder output, with the profile 8.1 RPU of each frame, into the MKV file (own thread). */
@@ -1659,17 +1768,17 @@ public final class FelTestRunner {
         private final int index;
         private final int width;
         private final int height;
-        /** Queue the whole buffer (vendor formats sized for the video hardware). */
-        private final boolean wholeBuffer;
+        /** Qualcomm P010 layout (whole buffer queued, rows aligned for the video hardware). */
+        private final boolean venus;
         int size;
         String path;
 
-        EncoderInput(MediaCodec encoder, int index, int width, int height, boolean wholeBuffer) {
+        EncoderInput(MediaCodec encoder, int index, int width, int height, boolean venus) {
             this.encoder = encoder;
             this.index = index;
             this.width = width;
             this.height = height;
-            this.wholeBuffer = wholeBuffer;
+            this.venus = venus;
         }
 
         @Override
@@ -1694,7 +1803,13 @@ public final class FelTestRunner {
             if (stride < width * 2) {
                 stride *= 2; // stride in samples
             }
-            int sliceHeight = format.containsKey(MediaFormat.KEY_SLICE_HEIGHT) ? format.getInteger(MediaFormat.KEY_SLICE_HEIGHT) : height;
+            final int reportedSliceHeight = format.containsKey(MediaFormat.KEY_SLICE_HEIGHT)
+                    ? format.getInteger(MediaFormat.KEY_SLICE_HEIGHT) : height;
+            int sliceHeight = reportedSliceHeight;
+            if (venus) {
+                // Qualcomm video buffers: luma rows aligned to 32 (the encoder may report the picture height)
+                sliceHeight = Math.max(sliceHeight, (height + 31) / 32 * 32);
+            }
             if (sliceHeight < height || (long) stride * sliceHeight + (long) stride * height / 2 > buffer.capacity()) {
                 sliceHeight = height;
             }
@@ -1708,9 +1823,10 @@ public final class FelTestRunner {
             final ByteBuffer uvTarget = buffer.duplicate();
             uvTarget.position(uvOffset);
             copyRows(uv, uvRowBytes, uvTarget.slice(), stride, height / 2, width * 2);
-            size = wholeBuffer ? buffer.capacity() : total;
-            path = "ByteBuffer P010 (stride " + stride + ", slice height " + sliceHeight + ", buffer " + buffer.capacity()
-                    + " bytes, " + size + " queued)";
+            size = venus ? buffer.capacity() : total;
+            path = "ByteBuffer P010 (stride " + stride + ", slice height " + sliceHeight
+                    + (sliceHeight != reportedSliceHeight ? " (the encoder said " + reportedSliceHeight + ")" : "")
+                    + ", buffer " + buffer.capacity() + " bytes, " + size + " queued)";
         }
     }
 

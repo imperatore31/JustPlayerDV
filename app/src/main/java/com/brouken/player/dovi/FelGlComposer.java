@@ -47,7 +47,7 @@ public final class FelGlComposer {
         void write(ByteBuffer yPlane, int yRowBytes, ByteBuffer uvPlane, int uvRowBytes) throws Exception;
     }
 
-    /** Number of points of {@link #probe}, {@link #readComposedCodes} and {@link #readCheckCodes}. */
+    /** Number of points of {@link #probe}. */
     static final int PROBES = 64;
 
     private static final int EGL_RECORDABLE_ANDROID = 0x3142;
@@ -257,13 +257,20 @@ public final class FelGlComposer {
             + "  }\n"
             + "}\n";
 
-    /** Y, Cb, Cr codes of the picture on the check surface (bound as uBl) at the probe points. */
+    /**
+     * The picture on the check surface (bound as uBl) on the chroma grid: for each chroma sample, the
+     * luma of its top-left pixel, Cb and Cr, packed as 10-bit codes in one integer; four samples per
+     * texel.
+     */
     private static final String CHECK_MAIN = "layout(location = 0) out uvec4 outValue;\n"
+            + "uint packCodes(ivec2 c) {\n"
+            + "  vec2 ch = min(blChroma(c), vec2(1023.0));\n"
+            + "  return uint(min(blLuma(c * 2), 1023.0)) | (uint(ch.x) << 10) | (uint(ch.y) << 20);\n"
+            + "}\n"
             + "void main() {\n"
-            + "  int i = int(gl_FragCoord.x);\n"
-            + "  ivec2 p = ivec2((i * 7919 + 13) % int(uBlGeom.x), (i * 104729 + 7) % int(uBlGeom.y));\n"
-            + "  vec2 c = blChroma(p / 2);\n"
-            + "  outValue = uvec4(uint(blLuma(p)), uint(c.x), uint(c.y), 0u);\n"
+            + "  ivec2 f = ivec2(gl_FragCoord.xy);\n"
+            + "  int x = f.x * 4;\n"
+            + "  outValue = uvec4(packCodes(ivec2(x, f.y)), packCodes(ivec2(x + 1, f.y)), packCodes(ivec2(x + 2, f.y)), packCodes(ivec2(x + 3, f.y)));\n"
             + "}\n";
 
     /**
@@ -446,7 +453,7 @@ public final class FelGlComposer {
         return elSurface;
     }
 
-    /** Surface for a decoder showing a picture to compare with {@link #readCheckCodes}. */
+    /** Surface for a decoder showing a picture to compare with {@link #readCheckPlanes}. */
     public Surface getCheckSurface() {
         return checkSurface;
     }
@@ -610,54 +617,81 @@ public final class FelGlComposer {
         }
     }
 
-    /** Point i of the probes, as in the shaders: {x, y}. */
-    static int[] probePoint(int i, int w, int h) {
-        return new int[]{(i * 7919 + 13) % w, (i * 104729 + 7) % h};
+    /**
+     * A picture on its chroma grid ({@code width} x {@code height} chroma samples): the luma code of
+     * the top-left pixel of each 2x2 block, and the Cb and Cr codes.
+     */
+    public static final class Planes {
+        public final int width;
+        public final int height;
+        public final short[] y;
+        public final short[] cb;
+        public final short[] cr;
+
+        public Planes(int width, int height) {
+            this.width = width;
+            this.height = height;
+            y = new short[width * height];
+            cb = new short[width * height];
+            cr = new short[width * height];
+        }
     }
 
-    /** Y, Cb, Cr output codes of the last composed picture at the probe points ({@link #PROBES} x 3). */
-    public int[] readComposedCodes() {
-        final int[] codes = new int[PROBES * 3];
-        final ByteBuffer texel = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder());
-        for (int i = 0; i < PROBES; i++) {
-            final int[] p = probePoint(i, width, height);
-            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, yFramebuffer);
-            texel.clear();
-            GLES30.glReadPixels(p[0] / 2, p[1], 1, 1, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, texel);
-            final int b = (p[0] & 1) == 0 ? 0 : 2;
-            codes[i * 3] = ((texel.get(b) & 0xFF) | (texel.get(b + 1) & 0xFF) << 8) >> 6;
-            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, uvFramebuffer);
-            texel.clear();
-            GLES30.glReadPixels(p[0] / 2, p[1] / 2, 1, 1, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, texel);
-            codes[i * 3 + 1] = ((texel.get(0) & 0xFF) | (texel.get(1) & 0xFF) << 8) >> 6;
-            codes[i * 3 + 2] = ((texel.get(2) & 0xFF) | (texel.get(3) & 0xFF) << 8) >> 6;
-        }
+    /** The last composed picture (output codes), for {@link #readCheckPlanes} comparisons. */
+    public Planes readComposedPlanes() {
+        final int cw = width / 2;
+        final int ch = height / 2;
+        final ByteBuffer y = ByteBuffer.allocateDirect(cw * height * 4).order(ByteOrder.nativeOrder());
+        final ByteBuffer uv = ByteBuffer.allocateDirect(cw * ch * 4).order(ByteOrder.nativeOrder());
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, yFramebuffer);
+        GLES30.glReadPixels(0, 0, cw, height, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, y);
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, uvFramebuffer);
+        GLES30.glReadPixels(0, 0, cw, ch, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, uv);
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
         checkGl("read composed");
-        return codes;
+        final Planes planes = new Planes(cw, ch);
+        for (int row = 0; row < ch; row++) {
+            for (int x = 0; x < cw; x++) {
+                final int i = row * cw + x;
+                // Y texel x of row 2 * row holds pixels 2x and 2x + 1
+                final int yo = (2 * row * cw + x) * 4;
+                planes.y[i] = (short) (((y.get(yo) & 0xFF) | (y.get(yo + 1) & 0xFF) << 8) >> 6);
+                final int uo = i * 4;
+                planes.cb[i] = (short) (((uv.get(uo) & 0xFF) | (uv.get(uo + 1) & 0xFF) << 8) >> 6);
+                planes.cr[i] = (short) (((uv.get(uo + 2) & 0xFF) | (uv.get(uo + 3) & 0xFF) << 8) >> 6);
+            }
+        }
+        return planes;
     }
 
     /**
-     * Y, Cb, Cr codes of the picture latched by {@link #awaitCheckFrame} at the probe points
-     * ({@link #PROBES} x 3), with the normalization found by {@link #calibrate}.
+     * The picture latched by {@link #awaitCheckFrame}, with the normalization found by
+     * {@link #calibrate}.
      */
-    public int[] readCheckCodes() {
-        final int texture = createTexture(GLES30.GL_RGBA32UI, PROBES, 1);
+    public Planes readCheckPlanes() {
+        final int cw = width / 2;
+        final int ch = height / 2;
+        final int tw = (cw + 3) / 4;
+        final int texture = createTexture(GLES30.GL_RGBA32UI, tw, ch);
         final int framebuffer = createFramebuffer(texture);
-        draw(checkProgram, framebuffer, PROBES, 1, true);
-        final IntBuffer v = ByteBuffer.allocateDirect(PROBES * 16).order(ByteOrder.nativeOrder()).asIntBuffer();
+        draw(checkProgram, framebuffer, tw, ch, true);
+        final IntBuffer v = ByteBuffer.allocateDirect(tw * ch * 16).order(ByteOrder.nativeOrder()).asIntBuffer();
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, framebuffer);
-        GLES30.glReadPixels(0, 0, PROBES, 1, GLES30.GL_RGBA_INTEGER, GLES30.GL_UNSIGNED_INT, v);
+        GLES30.glReadPixels(0, 0, tw, ch, GLES30.GL_RGBA_INTEGER, GLES30.GL_UNSIGNED_INT, v);
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
         deleteFramebuffer(framebuffer, texture);
         checkGl("read check");
-        final int[] codes = new int[PROBES * 3];
-        for (int i = 0; i < PROBES; i++) {
-            codes[i * 3] = v.get(i * 4);
-            codes[i * 3 + 1] = v.get(i * 4 + 1);
-            codes[i * 3 + 2] = v.get(i * 4 + 2);
+        final Planes planes = new Planes(cw, ch);
+        for (int row = 0; row < ch; row++) {
+            for (int x = 0; x < cw; x++) {
+                final int value = v.get(row * tw * 4 + x);
+                final int i = row * cw + x;
+                planes.y[i] = (short) (value & 1023);
+                planes.cb[i] = (short) ((value >> 10) & 1023);
+                planes.cr[i] = (short) ((value >> 20) & 1023);
+            }
         }
-        return codes;
+        return planes;
     }
 
     /**
