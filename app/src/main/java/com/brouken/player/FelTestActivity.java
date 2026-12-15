@@ -33,7 +33,11 @@ import androidx.annotation.Nullable;
 import androidx.annotation.RequiresApi;
 import androidx.appcompat.app.AppCompatActivity;
 
+import com.brouken.player.dovi.FelExitInfo;
 import com.brouken.player.dovi.FelTestRunner;
+
+import java.io.PrintWriter;
+import java.io.StringWriter;
 
 /**
  * Screen of the experimental "FEL test" (Settings, dangerous section, Android 10+): picks a
@@ -55,13 +59,18 @@ public class FelTestActivity extends AppCompatActivity {
     private static final String KEY_SUCCESS = "success";
     /** Report so far, kept while running in case the app is closed during the test. */
     private static final String KEY_PARTIAL_REPORT = "partialReport";
+    /** When the test started (System.currentTimeMillis), to find why Android closed the app. */
+    private static final String KEY_STARTED_AT = "startedAt";
+    /** Java error that closed the app during the test. */
+    private static final String KEY_CRASH = "crash";
+    private static boolean crashHandlerInstalled;
 
     // The test keeps running if the screen is closed: its state lives here.
     private static volatile FelTestRunner runner;
     private static volatile int progressPhase;
     private static volatile int progressPercent;
     private static volatile String progressDetail = "";
-    private String savedPartialReport;
+    private boolean stoppedWhileRunning;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private SharedPreferences prefs;
@@ -111,6 +120,30 @@ public class FelTestActivity extends AppCompatActivity {
     protected void onPause() {
         super.onPause();
         handler.removeCallbacks(refresh);
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        final FelTestRunner current = runner;
+        if (current != null && stoppedWhileRunning) {
+            current.note("Note: back on the test screen (" + progressWhere() + ")");
+        }
+        stoppedWhileRunning = false;
+    }
+
+    private static String progressWhere() {
+        return progressDetail.isEmpty() ? progressPercent + "% of the phase" : progressDetail;
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        final FelTestRunner current = runner;
+        if (current != null && !isChangingConfigurations()) {
+            stoppedWhileRunning = true;
+            current.note("Note: the test screen was left (screen off, Home or another app) at " + progressWhere());
+        }
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -225,19 +258,16 @@ public class FelTestActivity extends AppCompatActivity {
             final String detail = progressDetail;
             statusText.setText(getString(phaseText(progressPhase)) + (detail.isEmpty() ? "" : "\n" + detail));
             if (current != null) {
-                final String partial = current.getReport();
-                reportText.setText(partial);
-                if (!partial.equals(savedPartialReport)) {
-                    savedPartialReport = partial;
-                    prefs.edit().putString(KEY_PARTIAL_REPORT, partial).apply();
-                }
+                reportText.setText(current.getReport());
             }
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         } else {
             String report = prefs.getString(KEY_REPORT, null);
             if (report == null && prefs.getString(KEY_PARTIAL_REPORT, null) != null) {
-                report = prefs.getString(KEY_PARTIAL_REPORT, "")
-                        + "\nINTERRUPTED: the app was closed during the test (it stopped after the last line above).\n";
+                report = interruptedReport();
+                // Once: Android's record of the closing is read only here
+                prefs.edit().putString(KEY_REPORT, report).putBoolean(KEY_SUCCESS, false)
+                        .remove(KEY_PARTIAL_REPORT).remove(KEY_CRASH).apply();
             }
             statusText.setText(report == null ? "" : getString(prefs.getBoolean(KEY_SUCCESS, false)
                     ? R.string.fel_test_done : R.string.fel_test_failed));
@@ -248,6 +278,75 @@ public class FelTestActivity extends AppCompatActivity {
         openB.setVisibility(!running && prefs.getString(KEY_URI_B, null) != null ? View.VISIBLE : View.GONE);
         openC.setVisibility(!running && prefs.getString(KEY_URI_C, null) != null ? View.VISIBLE : View.GONE);
         reportButtons.setVisibility(reportText.getText().length() > 0 ? View.VISIBLE : View.GONE);
+    }
+
+    /** The report saved while running, with why the app was closed (Java error or Android's record). */
+    private String interruptedReport() {
+        final String partial = prefs.getString(KEY_PARTIAL_REPORT, "");
+        final StringBuilder sb = new StringBuilder(partial);
+        sb.append("\nINTERRUPTED: the app was closed during the test (it stopped after the last line above).\n");
+        final String crash = prefs.getString(KEY_CRASH, null);
+        if (crash != null) {
+            sb.append(crash).append('\n');
+        }
+        long startedAt = prefs.getLong(KEY_STARTED_AT, 0);
+        if (startedAt == 0) {
+            // Test started by an older version: the time on the first line of the report
+            startedAt = reportStartTime(partial);
+        }
+        final String exit = startedAt > 0 ? FelExitInfo.describeExitSince(this, startedAt) : null;
+        if (exit != null) {
+            sb.append(exit).append('\n');
+        } else if (crash == null && startedAt > 0) {
+            sb.append(Build.VERSION.SDK_INT >= 30 ? "Android recorded no reason.\n"
+                    : "The reason can't be read on this Android version.\n");
+        }
+        return sb.toString();
+    }
+
+    /** The start of the test from the first line of its report ("... FEL test - 2026-12-15 16:00"), or 0. */
+    private static long reportStartTime(String report) {
+        final java.util.regex.Matcher matcher = java.util.regex.Pattern
+                .compile("FEL test - (\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2})").matcher(report);
+        if (!matcher.find()) {
+            return 0;
+        }
+        try {
+            final java.util.Date date = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.ROOT)
+                    .parse(matcher.group(1));
+            return date != null ? date.getTime() : 0;
+        } catch (java.text.ParseException e) {
+            return 0;
+        }
+    }
+
+    /** Keeps the stack trace of a Java error that closes the app during the test (then Android shows it as usual). */
+    private static void installCrashHandler(Context appContext) {
+        if (crashHandlerInstalled) {
+            return;
+        }
+        crashHandlerInstalled = true;
+        final Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((thread, error) -> {
+            if (runner != null) {
+                try {
+                    final StringWriter trace = new StringWriter();
+                    error.printStackTrace(new PrintWriter(trace));
+                    final String[] lines = trace.toString().split("\n");
+                    final StringBuilder sb = new StringBuilder("Java error in thread \"" + thread.getName() + "\":");
+                    for (int i = 0; i < lines.length && i < 25; i++) {
+                        sb.append("\n  ").append(lines[i].trim());
+                    }
+                    appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                            .putString(KEY_CRASH, sb.toString()).commit();
+                } catch (Throwable ignored) {
+                    // Keep the default behaviour
+                }
+            }
+            if (previous != null) {
+                previous.uncaughtException(thread, error);
+            }
+        });
     }
 
     private static int phaseText(int phase) {
@@ -311,9 +410,9 @@ public class FelTestActivity extends AppCompatActivity {
                 .putInt(KEY_DURATION, durationSeconds)
                 .putBoolean(KEY_FILE_C, fileCCheck.isChecked())
                 .remove(KEY_URI_A).remove(KEY_URI_B).remove(KEY_URI_C).remove(KEY_REPORT).remove(KEY_SUCCESS)
-                .remove(KEY_PARTIAL_REPORT)
-                .apply();
-        savedPartialReport = null;
+                .remove(KEY_PARTIAL_REPORT).remove(KEY_CRASH)
+                .putLong(KEY_STARTED_AT, System.currentTimeMillis())
+                .commit();
 
         final FelTestRunner.Options options = new FelTestRunner.Options();
         options.source = Uri.parse(source);
@@ -331,6 +430,10 @@ public class FelTestActivity extends AppCompatActivity {
             progressPercent = percent;
             progressDetail = detail;
         });
+        // The runner keeps its report here after each line, also when this screen is not shown
+        newRunner.setReportListener(report -> appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putString(KEY_PARTIAL_REPORT, report).commit());
+        installCrashHandler(appContext);
         runner = newRunner;
         final Thread thread = new Thread(() -> {
             final FelTestRunner.Result result = newRunner.run();

@@ -96,6 +96,11 @@ public final class FelTestRunner {
         void onProgress(int phase, int percent, String detail);
     }
 
+    /** Gets the whole report after each new line (on the thread that wrote it), to keep it if the app is closed. */
+    public interface ReportListener {
+        void onReport(String report);
+    }
+
     public static final class Options {
         public Uri source;
         public String sourceName = "video";
@@ -122,6 +127,8 @@ public final class FelTestRunner {
     private static final long MAX_DURATION_US = 180_000_000L;
     private static final long TIMEOUT_US = 5_000;
     private static final int[] PROBE_FRAMES = {0, 24, 240};
+    /** A progress line in the report every 15 s of video (speed, memory, temperature). */
+    private static final int STATUS_FRAMES = 360;
 
     private final Context context;
     private final File cacheDir;
@@ -129,6 +136,7 @@ public final class FelTestRunner {
     private final Options options;
     private final Listener listener;
     private final StringBuilder report = new StringBuilder();
+    @Nullable private volatile ReportListener reportListener;
     private volatile boolean cancelled;
 
     // Clip read from the source (package-private for the tests)
@@ -181,6 +189,15 @@ public final class FelTestRunner {
 
     public void cancel() {
         cancelled = true;
+    }
+
+    public void setReportListener(@Nullable ReportListener reportListener) {
+        this.reportListener = reportListener;
+    }
+
+    /** Adds a line about something that happened outside the test (e.g. the app went to the background). */
+    public void note(String text) {
+        line(text);
     }
 
     public Result run() {
@@ -1067,6 +1084,9 @@ public final class FelTestRunner {
             int checkState = 0;
             String checkResult = null;
             boolean bitDepthChecked = false;
+            line("Status at the start: " + systemStatus());
+            long segmentStartNs = System.nanoTime();
+            int segmentStartFrame = 0;
 
             while (!encoderOutput.done) {
                 checkCancelled();
@@ -1284,6 +1304,15 @@ public final class FelTestRunner {
                     }
                     composed++;
                     activity.set(System.nanoTime());
+                    if (composed % STATUS_FRAMES == 0) {
+                        final long now = System.nanoTime();
+                        line(String.format(Locale.ROOT, "Progress: frame %d of %d, %.1f fps (%.1f in the last %d), encoded %d; %s",
+                                composed, frames.size(), composed / ((now - passStarted) / 1e9),
+                                (composed - segmentStartFrame) / ((now - segmentStartNs) / 1e9), composed - segmentStartFrame,
+                                encoderOutput.frames, systemStatus()));
+                        segmentStartNs = now;
+                        segmentStartFrame = composed;
+                    }
                     if (composed % 12 == 0) {
                         progress(phase, 100 * composed / frames.size(), String.format(Locale.ROOT, "%d / %d, %.1f fps",
                                 composed, frames.size(), composed / ((System.nanoTime() - passStarted) / 1e9)));
@@ -2394,7 +2423,85 @@ public final class FelTestRunner {
     private void line(String text) {
         synchronized (report) {
             report.append(text).append('\n');
+            final ReportListener listener = reportListener;
+            if (listener != null) {
+                // Under the lock, so that the copies arrive in order
+                listener.onReport(report.toString());
+            }
         }
+    }
+
+    /** Memory and temperature of the device, for the progress lines of the report. */
+    String systemStatus() {
+        final StringBuilder sb = new StringBuilder();
+        final long rssKb = readRssKb();
+        if (rssKb > 0) {
+            sb.append("app memory ").append(rssKb / 1024).append(" MB");
+        }
+        final Runtime runtime = Runtime.getRuntime();
+        sb.append(sb.length() > 0 ? ", " : "").append("Java ").append((runtime.totalMemory() - runtime.freeMemory()) >> 20)
+                .append(" of ").append(runtime.maxMemory() >> 20).append(" MB");
+        if (context != null) {
+            try {
+                final android.app.ActivityManager manager = context.getSystemService(android.app.ActivityManager.class);
+                if (manager != null) {
+                    final android.app.ActivityManager.MemoryInfo memory = new android.app.ActivityManager.MemoryInfo();
+                    manager.getMemoryInfo(memory);
+                    sb.append(String.format(Locale.ROOT, ", device free %.1f of %.1f GB%s", memory.availMem / 1e9,
+                            memory.totalMem / 1e9, memory.lowMemory ? " (LOW)" : ""));
+                }
+                if (Build.VERSION.SDK_INT >= 29) {
+                    final android.os.PowerManager power = context.getSystemService(android.os.PowerManager.class);
+                    if (power != null) {
+                        sb.append(", temperature: ").append(thermalStatusName(power.getCurrentThermalStatus()));
+                        if (Build.VERSION.SDK_INT >= 30) {
+                            final float headroom = power.getThermalHeadroom(0);
+                            if (!Float.isNaN(headroom)) {
+                                sb.append(String.format(Locale.ROOT, " (%.0f%% of the slow-down limit)", headroom * 100));
+                            }
+                        }
+                    }
+                }
+            } catch (RuntimeException e) {
+                sb.append(", (").append(e.getClass().getSimpleName()).append(")");
+            }
+        }
+        return sb.toString();
+    }
+
+    static String thermalStatusName(int status) {
+        switch (status) {
+            case 0:
+                return "normal";
+            case 1:
+                return "warm (light)";
+            case 2:
+                return "hot (moderate, may slow down)";
+            case 3:
+                return "very hot (severe, slowing down)";
+            case 4:
+                return "critical";
+            case 5:
+                return "emergency";
+            case 6:
+                return "about to shut down";
+            default:
+                return "unknown (" + status + ")";
+        }
+    }
+
+    private static long readRssKb() {
+        try (java.io.BufferedReader reader = new java.io.BufferedReader(new java.io.FileReader("/proc/self/status"))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.startsWith("VmRSS:")) {
+                    return Long.parseLong(line.substring(6).trim().split("\\s+")[0]);
+                }
+            }
+        } catch (IOException | RuntimeException e) {
+            // Not available
+        }
+        return -1;
     }
 
     /** The report so far (for the screen while running). */
