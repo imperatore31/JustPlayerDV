@@ -30,7 +30,7 @@ DV Player converte il video **mentre lo riproduce**, senza file temporanei e sen
 
 Funziona anche con lo streaming: per esempio da **Emby / Jellyfin / Plex** in *Direct Play* (il file MKV originale, senza transcodifica) oppure da **Stremio** e **Nuvio**, e in generale da qualsiasi app che permetta di aprire i video con un lettore esterno. Il consumo di processore è trascurabile.
 
-In più DV Player usa sempre il **decoder Dolby Vision** per i video Dolby Vision, anche quando il dispositivo dichiara capacità inferiori a quelle reali (per esempio "P8 FHD 30" su un tablet che riproduce senza problemi il 4K). Just Player 0.219 in questi casi riproduce il 4K Dolby Vision in semplice HDR10.
+In più DV Player usa sempre il **decoder Dolby Vision** per i video Dolby Vision, anche quando il dispositivo dichiara capacità inferiori a quelle reali (per esempio "P8 FHD 30" su un tablet che riproduce senza problemi il 4K). Just Player in questi casi riproduce il 4K Dolby Vision in semplice HDR10.
 
 ### Novità sperimentale: Dolby Vision → HDR10+
 Sui dispositivi **senza Dolby Vision ma con HDR10+** (per esempio Samsung e Google Pixel), DV Player può riprodurre i video Dolby Vision (profilo 7 MEL/FEL e profilo 8.1) come HDR10 con **metadati dinamici HDR10+** ricavati scena per scena da quelli Dolby Vision. Il risultato è un'approssimazione: migliore dell'HDR10 statico, ma non identico al Dolby Vision. Se il file contiene già metadati HDR10+, vengono usati quelli originali.
@@ -90,7 +90,7 @@ DV Player converts the video **while playing it**, with no temporary files and n
 
 It also works when streaming, e.g. from **Emby / Jellyfin / Plex** with *Direct Play* (original MKV file, no transcoding) or from **Stremio** and **Nuvio**, and in general from any app that can open videos in an external player. CPU usage is negligible.
 
-DV Player also always uses the **Dolby Vision decoder** for Dolby Vision videos, even when the device declares lower capabilities than it actually has (e.g. "P8 FHD 30" on a tablet that plays 4K just fine). In that case Just Player 0.219 plays 4K Dolby Vision as plain HDR10.
+DV Player also always uses the **Dolby Vision decoder** for Dolby Vision videos, even when the device declares lower capabilities than it actually has (e.g. "P8 FHD 30" on a tablet that plays 4K just fine). In that case Just Player plays 4K Dolby Vision as plain HDR10.
 
 ### New, experimental: Dolby Vision → HDR10+
 On devices **without Dolby Vision but with HDR10+** (e.g. Samsung and Google Pixel), DV Player can play Dolby Vision videos (profile 7 MEL/FEL and profile 8.1) as HDR10 with **HDR10+ dynamic metadata** derived scene by scene from the Dolby Vision metadata. It is an approximation: better than static HDR10, but not identical to Dolby Vision. If the file already carries HDR10+ metadata, the original metadata is used.
