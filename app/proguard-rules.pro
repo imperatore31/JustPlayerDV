@@ -33,6 +33,13 @@
 # PlayerActivity
 -keepclassmembers class androidx.media3.ui.PlayerControlView {
     private androidx.media3.ui.TrackNameProvider trackNameProvider;
+    private android.widget.PopupWindow settingsWindow;
+    private androidx.media3.ui.PlayerControlView$ComponentListener componentListener;
+    private androidx.media3.ui.PlayerControlView$PlaybackSpeedAdapter playbackSpeedAdapter;
+}
+-keepclassmembers class androidx.media3.ui.PlayerControlView$PlaybackSpeedAdapter {
+    private float[] playbackSpeeds;
+    private java.lang.String[] playbackSpeedTexts;
 }
 
 # Keep class and method names readable (the code is open source anyway): the error details shown

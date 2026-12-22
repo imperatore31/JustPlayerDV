@@ -53,7 +53,6 @@ class Prefs {
     private static final String PREF_KEY_SPEED = "speed";
     private static final String PREF_KEY_FILE_ACCESS = "fileAccess";
     private static final String PREF_KEY_DECODER_PRIORITY = "decoderPriority";
-    private static final String PREF_KEY_MAP_DV7 = "mapDV7ToHevc";
     static final String PREF_KEY_CONVERT_DV7 = "convertDV7ToP81";
     static final String PREF_KEY_CONVERT_DV_HDR10PLUS = "convertDVToHdr10Plus";
     private static final String PREF_KEY_DV_DIAGNOSTICS = "dvDiagnostics";
@@ -97,7 +96,6 @@ class Prefs {
     public boolean repeatToggle = false;
     public String fileAccess = "auto";
     public int decoderPriority = DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON;
-    public boolean mapDV7ToHevc = false;
     public boolean convertDV7ToP81 = false;
     public boolean convertDVToHdr10Plus = false;
     public boolean dvDiagnostics = false;
@@ -191,7 +189,6 @@ class Prefs {
         repeatToggle = mSharedPreferences.getBoolean(PREF_KEY_REPEAT_TOGGLE, repeatToggle);
         fileAccess = mSharedPreferences.getString(PREF_KEY_FILE_ACCESS, fileAccess);
         decoderPriority = Integer.parseInt(mSharedPreferences.getString(PREF_KEY_DECODER_PRIORITY, String.valueOf(decoderPriority)));
-        mapDV7ToHevc = mSharedPreferences.getBoolean(PREF_KEY_MAP_DV7, mapDV7ToHevc);
         convertDV7ToP81 = mSharedPreferences.getBoolean(PREF_KEY_CONVERT_DV7, convertDV7ToP81);
         convertDVToHdr10Plus = mSharedPreferences.getBoolean(PREF_KEY_CONVERT_DV_HDR10PLUS, convertDVToHdr10Plus);
         dvDiagnostics = mSharedPreferences.getBoolean(PREF_KEY_DV_DIAGNOSTICS, dvDiagnostics);

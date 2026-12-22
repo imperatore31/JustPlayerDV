@@ -32,11 +32,6 @@
     <string name="pref_skip_silence_off">Play content as is</string>
     <string name="pref_repeat_toggle">Repeat toggle</string>
     <string name="pref_repeat_toggle_summary">Extra control to allow indefinitely loop video (requires app restart)</string>
-    <string name="pref_map_dv7">Dolby Vision profile 7 fallback</string>
-    <string name="pref_map_dv7_on">On: Dolby Vision profile 7 plays as plain HDR10, without Dolby Vision</string>
-    <string name="pref_map_dv7_off">Off: Dolby Vision profile 7 goes to the decoder as is (most phones and tablets cannot play it)</string>
-    <string name="pref_map_dv7_not_needed">Not needed: Dolby Vision profile 7 is converted to profile 8.1 (setting below)</string>
-    <string name="pref_map_dv7_not_needed_hdr10plus">Not needed: Dolby Vision is converted to HDR10+ (setting below)</string>
     <string name="shortcut_videos">Videos</string>
     <string name="button_open">Open</string>
     <string name="button_crop">Resize</string>
@@ -64,7 +59,7 @@
     <string name="pref_subtitle_style_bold_on">Use bold typeface as regular</string>
     <string name="pref_subtitle_style_bold_off">Use default regular typeface</string>
     <string name="pref_convert_dv7">Convert Dolby Vision profile 7 to 8.1</string>
-    <string name="pref_convert_dv7_summary">Convert UHD Blu-ray Dolby Vision (profile 7 MEL/FEL) to profile 8.1 while playing, for devices that only support profile 8.1. Takes precedence over the profile 7 fallback.</string>
+    <string name="pref_convert_dv7_summary">Convert UHD Blu-ray Dolby Vision (profile 7 MEL/FEL) to profile 8.1 while playing, for devices that only support profile 8.1.</string>
     <string name="pref_convert_dv7_device">This device: Dolby Vision profile 8 %1$s, profile 7 %2$s</string>
     <string name="dv_supported">supported</string>
     <string name="dv_not_supported">not supported</string>

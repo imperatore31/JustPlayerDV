@@ -14,7 +14,6 @@ import androidx.appcompat.app.AppCompatActivity;
 import androidx.preference.ListPreference;
 import androidx.preference.Preference;
 import androidx.preference.PreferenceFragmentCompat;
-import androidx.preference.SwitchPreferenceCompat;
 import androidx.recyclerview.widget.RecyclerView;
 
 import com.brouken.player.dovi.DoviDeviceSupport;
@@ -105,21 +104,6 @@ public class SettingsActivity extends AppCompatActivity {
                         getString(!doviSupport.hdr10PlusDecoders.isEmpty() ? R.string.dv_supported : R.string.dv_not_supported)));
             }
 
-            // Just Player's profile 7 fallback (profile 7 as plain HEVC) only acts on profile 7 video,
-            // which never reaches the decoder while a conversion is on: greyed out with a note then.
-            updateDolbyVisionFallback(null, false);
-            final Preference.OnPreferenceChangeListener conversionChanged = (preference, newValue) -> {
-                // Called before the new value is saved
-                updateDolbyVisionFallback(preference.getKey(), Boolean.TRUE.equals(newValue));
-                return true;
-            };
-            if (preferenceConvertDV7 != null) {
-                preferenceConvertDV7.setOnPreferenceChangeListener(conversionChanged);
-            }
-            if (preferenceHdr10Plus != null) {
-                preferenceHdr10Plus.setOnPreferenceChangeListener(conversionChanged);
-            }
-
             // Profile built into the app: played as measured, no dialogue boost
             if (Prefs.getBundledProfile(requireContext()) != null) {
                 Preference preferenceVirtualSurround = findPreference("virtualSurround");
@@ -176,38 +160,6 @@ public class SettingsActivity extends AppCompatActivity {
                 entries.putAll(getLanguages());
                 listPreferenceLanguageAudio.setEntries(entries.values().toArray(new String[0]));
                 listPreferenceLanguageAudio.setEntryValues(entries.keySet().toArray(new String[0]));
-            }
-        }
-
-        private boolean isSwitchOn(String key) {
-            final SwitchPreferenceCompat preference = findPreference(key);
-            return preference != null && preference.isChecked();
-        }
-
-        /**
-         * @param changedKey a conversion switch that is being changed (its new value is not saved yet), or null
-         * @param newValue   its new value
-         */
-        private void updateDolbyVisionFallback(@Nullable String changedKey, boolean newValue) {
-            final SwitchPreferenceCompat fallback = findPreference("mapDV7ToHevc");
-            if (fallback == null) {
-                return;
-            }
-            final boolean convertDV7 = Prefs.PREF_KEY_CONVERT_DV7.equals(changedKey)
-                    ? newValue : isSwitchOn(Prefs.PREF_KEY_CONVERT_DV7);
-            final boolean convertHdr10Plus = Prefs.PREF_KEY_CONVERT_DV_HDR10PLUS.equals(changedKey)
-                    ? newValue : isSwitchOn(Prefs.PREF_KEY_CONVERT_DV_HDR10PLUS);
-            if (convertDV7 || convertHdr10Plus) {
-                // The Dolby Vision to HDR10+ conversion takes precedence over the profile 8.1 one
-                final String note = getString(convertHdr10Plus
-                        ? R.string.pref_map_dv7_not_needed_hdr10plus : R.string.pref_map_dv7_not_needed);
-                fallback.setSummaryOn(note);
-                fallback.setSummaryOff(note);
-                fallback.setEnabled(false);
-            } else {
-                fallback.setSummaryOn(R.string.pref_map_dv7_on);
-                fallback.setSummaryOff(R.string.pref_map_dv7_off);
-                fallback.setEnabled(true);
             }
         }
 
