@@ -63,7 +63,6 @@ Avvia un video, tocca lo schermo e **tieni premuta** l'icona dell'ingranaggio �
 - **Luminosità per l'HDR**: i video HDR (HDR10, HDR10+, HLG, Dolby Vision) partono con la luminosità a 28 su 30, gli altri con la luminosità automatica. Durante la visione puoi sempre cambiarla con il gesto. Attiva di default.
 - **Audio olografico per cuffie**: vedi sopra.
 - **Diagnostica Dolby Vision**: se attiva, a ogni pausa di un video Dolby Vision mostra il decoder usato, la modalità (Dolby Vision, HDR10+ o HDR10) e quanti metadati sono stati convertiti.
-- **Prova FEL (sperimentale, Android 10+; per ora solo nelle versioni di prova, non ancora nella versione pubblica)**: prende un pezzo (di default 1 minuto) di un film profilo 7 FEL e crea in *Film/DV Player* il file **A** (convertito in 8.1 come durante la riproduzione, senza lo strato FEL) e il file **B** (immagine ricostruita sul chip grafico con lo strato FEL completo e ricodificata in 8.1, con i metadati Dolby Vision originali), più un file **C** facoltativo (ricodificato senza FEL, come controllo). Guardandoli si vede se il FEL fa la differenza; il report misura anche se il dispositivo sarebbe abbastanza veloce per farlo durante la visione.
 
 ### Limiti
 - Solo profilo 7 a traccia singola (strato base + miglioramento + RPU nella stessa traccia, come nei remux MakeMKV). I file con lo strato di miglioramento in una traccia separata non sono supportati.
@@ -123,7 +122,6 @@ Start a video, tap the screen and **long press** the ⚙️ gear icon at the bot
 - **Brightness for HDR**: HDR videos (HDR10, HDR10+, HLG, Dolby Vision) start at brightness 28 of 30, the other videos with the automatic brightness. You can still change it with the gesture while watching. On by default.
 - **Virtual surround for headphones**: see above.
 - **Dolby Vision diagnostics**: when enabled, every pause of a Dolby Vision video shows the decoder in use, the mode (Dolby Vision, HDR10+ or HDR10) and how many RPUs were converted.
-- **FEL test (experimental, Android 10+; for now only in test versions, not yet in the public version)**: takes a piece (1 minute by default) of a profile 7 FEL movie and creates in *Movies/DV Player* file **A** (converted to 8.1 as during playback, without the FEL layer) and file **B** (picture rebuilt on the GPU with the full FEL layer and re-encoded as 8.1, with the original Dolby Vision metadata), plus an optional file **C** (re-encoded without FEL, as a control). Watching them shows whether FEL makes a difference; the report also measures whether the device would be fast enough to do it while playing.
 
 ### Limitations
 - Single-track profile 7 only (base layer + enhancement layer + RPU in one track, as in MakeMKV remuxes). Dual-track files are not supported.

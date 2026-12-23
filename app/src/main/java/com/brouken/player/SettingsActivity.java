@@ -81,6 +81,10 @@ public class SettingsActivity extends AppCompatActivity {
     }
 
     public static class SettingsFragment extends PreferenceFragmentCompat {
+
+        /** The FEL test screen (FelTestActivity) is kept in the code but not offered in the settings. */
+        private static final boolean FEL_TEST_VISIBLE = false;
+
         @Override
         public void onCreatePreferences(Bundle savedInstanceState, String rootKey) {
             Prefs.initDefaults(getPreferenceManager().getSharedPreferences(), requireContext());
@@ -116,9 +120,10 @@ public class SettingsActivity extends AppCompatActivity {
                 }
             }
 
-            // Experimental FEL test: needs MediaStore output and P010 encoding (Android 10+)
+            // Experimental FEL test (Android 10+), hidden: on the discs tried the FEL layer changes the
+            // picture less than re-encoding it does, so rebuilding it while playing is not worth it
             Preference preferenceFelTest = findPreference("felTest");
-            if (preferenceFelTest != null && Build.VERSION.SDK_INT >= 29) {
+            if (FEL_TEST_VISIBLE && preferenceFelTest != null && Build.VERSION.SDK_INT >= 29) {
                 preferenceFelTest.setVisible(true);
                 preferenceFelTest.setOnPreferenceClickListener(preference -> {
                     startActivity(new android.content.Intent(requireContext(), FelTestActivity.class));
