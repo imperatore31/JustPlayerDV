@@ -9,7 +9,7 @@
 - **Messaggi di errore chiari:** se un video non si può leggere compare un messaggio, con *Dettagli* sulla causa, invece di fermarsi senza spiegazioni.
 - **Streaming più tollerante:** attese più lunghe per i server lenti (30 secondi invece di 8) e reindirizzamenti tra http e https seguiti.
 - **Audio olografico 7.1 per cuffie:** casse virtuali intorno a te con qualsiasi cuffia, a filo o Bluetooth. Si attiva nelle impostazioni, sezione *Audio olografico (cuffie)*.
-- **Basato su Just Player 0.222:** velocità 1,75×, scelta dei sottotitoli forzati, barra di avanzamento nei controlli, sfondo dei sottotitoli più comodo e la libreria video Media3 più recente (1.12.0-rc02).
+- **Basato su Just Player 0.222:** velocità 1,75×, barra di avanzamento nei controlli, sfondo dei sottotitoli più comodo e la libreria video Media3 più recente (1.12.0-rc02).
 - Sui dispositivi che non supportano il profilo 7, la libreria video ora riproduce da sola il Dolby Vision profilo 7 come HDR10 quando la conversione è spenta: l'impostazione *Retrocompatibilità del profilo 7 Dolby Vision* non serve più ed è stata tolta.
 
 ### 🇬🇧 What's new
@@ -23,5 +23,5 @@
 - **Clear error messages:** when a video can't be read, a message with *Details* on the cause is shown, instead of stopping without a word.
 - **More tolerant streaming:** longer waits for slow servers (30 seconds instead of 8), redirects between http and https followed.
 - **7.1 virtual surround for headphones:** virtual speakers around you with any wired or Bluetooth headphones. Enable it in the settings, *Headphone virtual surround* section.
-- **Based on Just Player 0.222:** 1.75× speed, choice of the forced subtitle track, a progress bar in the controls, better subtitle background and the latest Media3 video library (1.12.0-rc02).
+- **Based on Just Player 0.222:** 1.75× speed, a progress bar in the controls, better subtitle background and the latest Media3 video library (1.12.0-rc02).
 - On devices that don't support profile 7, the video library now plays Dolby Vision profile 7 as HDR10 by itself when the conversion is off: the *Dolby Vision profile 7 fallback* setting is no longer needed and has been removed.
