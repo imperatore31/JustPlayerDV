@@ -43,9 +43,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=1" \
-            --jq '.[0] | "\(.id) \(.tag_name) \(.target_commitish)"' > "$RUNNER_TEMP/newest.txt"
+          # Drafts are listed before newer public releases: the highest id is the newest one
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" \
+            --jq 'max_by(.id) | "\(.id) \(.tag_name) \(.target_commitish)"' > "$RUNNER_TEMP/newest.txt"
           read -r id tag target < "$RUNNER_TEMP/newest.txt"
+          case "$tag" in
+            v*) ;;
+            *) echo "::notice::The newest release has no version tag ($tag): its text is not changed."; exit 0 ;;
+          esac
           commit=$(git rev-list -n 1 "$tag" 2>/dev/null || git rev-parse "$target")
           # The notes describe main: if the app changed after that release (e.g. newer test versions
           # were deleted), they would describe things it doesn't have, so its text is left alone.
@@ -56,4 +61,6 @@ jobs:
             esac
           done
           sh .github/scripts/release-body.sh "${tag#v}" "$commit" > "$RUNNER_TEMP/release-body.md"
-          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F "body=@$RUNNER_TEMP/release-body.md" > /dev/null
+          # Without tag_name GitHub drops the version tag of a draft ("untagged-...")
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -f "tag_name=$tag" \
+            -F "body=@$RUNNER_TEMP/release-body.md" > /dev/null
